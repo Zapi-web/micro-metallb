@@ -5,40 +5,33 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
-	"net"
 	"net/netip"
 	"sync"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+
 	"github.com/zapi-web/micro-metallb/internal/domain"
 )
 
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -target bpfel -cflags "-O2 -g -Wall -Wno-missing-declarations -I/usr/include -D__TARGET_ARCH_x86" xdpLb ../../bpf/xdp.c
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -target bpfel -cflags "-O2 -g -Wall -Wno-missing-declarations -mcpu=v3 -I/usr/include -D__TARGET_ARCH_x86" xdpLb ../../bpf/xdp.c
 
 const maxBackends = 64
 
 type Manager struct {
-	iface     string
 	objs      xdpLbObjects
 	link      link.Link
 	closeOnce sync.Once
 }
 
-func New(iface string) (*Manager, error) {
-	ifi, err := net.InterfaceByName(iface)
-	if err != nil {
-		return nil, fmt.Errorf("failed to interface %q: %w", iface, err)
-	}
-
+func New() (*Manager, error) {
 	var objs xdpLbObjects
 	if err := loadXdpLbObjects(&objs, nil); err != nil {
 		return nil, fmt.Errorf("failed to load objects in memory: %w", err)
 	}
 
 	tp, err := link.AttachXDP(link.XDPOptions{
-		Program:   objs.XdpLb,
-		Interface: ifi.Index,
+		Program: objs.XdpLb,
 	})
 
 	if err != nil {
@@ -49,9 +42,8 @@ func New(iface string) (*Manager, error) {
 	}
 
 	return &Manager{
-		iface: iface,
-		objs:  objs,
-		link:  tp,
+		objs: objs,
+		link: tp,
 	}, nil
 }
 
@@ -74,11 +66,11 @@ func (m *Manager) UpsertService(s domain.Service) error {
 
 	val := xdpLbLbService{Count: uint32(len(s.Backends))}
 	for i, b := range s.Backends {
-		if len(b.MAC) != 6 {
-			return fmt.Errorf("backend %d: MAC must be 6 bytes, got %d", i, len(b.MAC))
+		if !b.IP.Is4() {
+			return fmt.Errorf("backend %d: IP must be v4, got %s", i, b.IP.String())
 		}
-		copy(val.Backends[i].Mac[:], b.MAC)
-		val.Backends[i].TargetPort = bpfHtons(b.TargetPort)
+		val.Backends[i].Ip = ip4ToKey(b.IP)
+		val.Backends[i].Port = bpfHtons(b.Port)
 	}
 
 	return m.objs.LbServices.Put(&key, &val)
@@ -97,16 +89,24 @@ func (m *Manager) DeleteService(s domain.Service) error {
 	return nil
 }
 
-func (m *Manager) SetLBMAC(mac net.HardwareAddr) error {
-	if len(mac) != 6 {
-		return fmt.Errorf("MAC must be 6 bytes, got %d", len(mac))
+func (m *Manager) SetConfig(snatIP netip.Addr, portMin, portMax uint16) error {
+	if portMin == 0 {
+		return errors.New("portMin can't be zero")
+	}
+	if portMin >= portMax {
+		return errors.New("portMax must be greater than portMin")
+	}
+	if !snatIP.Is4() {
+		return fmt.Errorf("%s snatIp is not v4", snatIP.String())
 	}
 
-	key := uint32(0)
-	val := xdpLbLbMac{IsSet: 1}
-	copy(val.Mac[:], mac)
+	cfg := xdpLbLbConfig{
+		SnatIp:  ip4ToKey(snatIP),
+		PortMin: bpfHtons(portMin),
+		PortMax: bpfHtons(portMax),
+	}
 
-	return m.objs.LbMac.Put(&key, &val)
+	return m.objs.LbCfg.Put(uint32(0), &cfg)
 }
 
 func (m *Manager) Close() error {

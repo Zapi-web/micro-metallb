@@ -13,6 +13,33 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type xdpLbCtKey struct {
+	_     structs.HostLayout
+	Saddr uint32
+	Daddr uint32
+	Sport uint16
+	Dport uint16
+	Proto uint8
+	Pad   [3]uint8
+}
+
+type xdpLbCtVal struct {
+	_     structs.HostLayout
+	Saddr uint32
+	Daddr uint32
+	Sport uint16
+	Dport uint16
+	Pad   uint32
+}
+
+type xdpLbLbConfig struct {
+	_       structs.HostLayout
+	SnatIp  uint32
+	PortMin uint16
+	PortMax uint16
+	Pad     uint32
+}
+
 type xdpLbLbKey struct {
 	_     structs.HostLayout
 	Vip   uint32
@@ -21,40 +48,39 @@ type xdpLbLbKey struct {
 	Pad   uint8
 }
 
-type xdpLbLbMac struct {
-	_     structs.HostLayout
-	Mac   [6]uint8
-	IsSet uint8
-}
-
 type xdpLbLbService struct {
 	_        structs.HostLayout
 	Count    uint32
 	Rr       uint32
 	Backends [64]struct {
-		_          structs.HostLayout
-		Mac        [6]uint8
-		TargetPort uint16
-		Reserved   uint32
+		_    structs.HostLayout
+		Ip   uint32
+		Port uint16
+		Pad  uint16
 	}
 }
 
 type xdpLbLbStats struct {
-	_       structs.HostLayout
-	Packets uint64
-	Pass    uint64
-	Tx      uint64
-	Drop    uint64
+	_        structs.HostLayout
+	Rx       uint64
+	CtHit    uint64
+	NewFlow  uint64
+	Tx       uint64
+	NoSvc    uint64
+	SnatFail uint64
+	Frag     uint64
+	FibFail  uint64
 }
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	xdpLbMapLbMac      = "lb_mac"
-	xdpLbMapLbServices = "lb_services"
-	xdpLbMapLbStats    = "lb_stats"
-	xdpLbProgXdpLb     = "xdp_lb"
+	xdpLbMapLbCfg       = "lb_cfg"
+	xdpLbMapLbConntrack = "lb_conntrack"
+	xdpLbMapLbServices  = "lb_services"
+	xdpLbMapLbStats     = "lb_stats"
+	xdpLbProgXdpLb      = "xdp_lb"
 )
 
 // loadXdpLb returns the embedded CollectionSpec for xdpLb.
@@ -106,9 +132,10 @@ type xdpLbProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpLbMapSpecs struct {
-	LbMac      *ebpf.MapSpec `ebpf:"lb_mac"`
-	LbServices *ebpf.MapSpec `ebpf:"lb_services"`
-	LbStats    *ebpf.MapSpec `ebpf:"lb_stats"`
+	LbCfg       *ebpf.MapSpec `ebpf:"lb_cfg"`
+	LbConntrack *ebpf.MapSpec `ebpf:"lb_conntrack"`
+	LbServices  *ebpf.MapSpec `ebpf:"lb_services"`
+	LbStats     *ebpf.MapSpec `ebpf:"lb_stats"`
 }
 
 // xdpLbVariableSpecs contains global variables before they are loaded into the kernel.
@@ -137,14 +164,16 @@ func (o *xdpLbObjects) Close() error {
 //
 // It can be passed to loadXdpLbObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpLbMaps struct {
-	LbMac      *ebpf.Map `ebpf:"lb_mac"`
-	LbServices *ebpf.Map `ebpf:"lb_services"`
-	LbStats    *ebpf.Map `ebpf:"lb_stats"`
+	LbCfg       *ebpf.Map `ebpf:"lb_cfg"`
+	LbConntrack *ebpf.Map `ebpf:"lb_conntrack"`
+	LbServices  *ebpf.Map `ebpf:"lb_services"`
+	LbStats     *ebpf.Map `ebpf:"lb_stats"`
 }
 
 func (m *xdpLbMaps) Close() error {
 	return _XdpLbClose(
-		m.LbMac,
+		m.LbCfg,
+		m.LbConntrack,
 		m.LbServices,
 		m.LbStats,
 	)
