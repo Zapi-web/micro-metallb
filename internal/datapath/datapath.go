@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"net"
 	"net/netip"
 	"sync"
 
@@ -24,14 +25,20 @@ type Manager struct {
 	closeOnce sync.Once
 }
 
-func New() (*Manager, error) {
+func New(iface string) (*Manager, error) {
+	ifi, err := net.InterfaceByName(iface)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get interface %q: %w", iface, err)
+	}
+
 	var objs xdpLbObjects
 	if err := loadXdpLbObjects(&objs, nil); err != nil {
 		return nil, fmt.Errorf("failed to load objects in memory: %w", err)
 	}
 
 	tp, err := link.AttachXDP(link.XDPOptions{
-		Program: objs.XdpLb,
+		Program:   objs.XdpLb,
+		Interface: ifi.Index,
 	})
 
 	if err != nil {

@@ -154,7 +154,7 @@ static __always_inline __u32 flow_hash(__be32 saddr, __be32 daddr, __be16 sport,
 	return h;
 }
 
-static __always_inline void rewrite_packet(struct iphdr *iph, void *l4,const struct ct_key *old, const struct ct_val *nw) {
+static __always_inline int rewrite_packet(void *data_end, struct iphdr *iph, void *l4,const struct ct_key *old, const struct ct_val *nw) {
 	__be32 os = old->saddr, od = old->daddr;
 	__be16 osp = old->sport, odp = old->dport;
 	__be32 ns = nw->saddr, nd = nw->daddr;
@@ -171,6 +171,7 @@ static __always_inline void rewrite_packet(struct iphdr *iph, void *l4,const str
 
 	if (old->proto == IPPROTO_TCP) {
 		struct tcphdr *tcp = l4;
+		if ((void *)(tcp + 1) > data_end) return -1;
 
 		if (os != ns)
 			csum_replace4(&tcp->check, os, ns);
@@ -185,6 +186,7 @@ static __always_inline void rewrite_packet(struct iphdr *iph, void *l4,const str
 		tcp->dest = ndp;
 	} else {
 		struct udphdr *udp = l4;
+		if ((void *)(udp + 1) > data_end) return -1;
 
 		/* checksum 0 means "no checksum" for IPv4 UDP; keep it 0. */
 		if (udp->check != 0) {
@@ -201,28 +203,35 @@ static __always_inline void rewrite_packet(struct iphdr *iph, void *l4,const str
 		udp->source = nsp;
 		udp->dest = ndp;
 	}
+
+	return 0;
 }
 
-static __always_inline int do_redirect(struct xdp_md *ctx, struct iphdr *iph) {
-	struct bpf_fib_lookup fib = {};
+static __always_inline int fib_resolve(struct xdp_md *ctx, struct iphdr *iph,
+				       const struct ct_val *nw,
+				       struct bpf_fib_lookup *fib)
+{
+	fib->family      = AF_INET;
+	fib->tos         = iph->tos;
+	fib->l4_protocol = iph->protocol;
+	fib->tot_len     = bpf_ntohs(iph->tot_len);
+	fib->ifindex     = ctx->ingress_ifindex;
+	fib->ipv4_src    = nw->saddr;   /* кортеж после NAT */
+	fib->ipv4_dst    = nw->daddr;
 
-	fib.family = AF_INET;
-	fib.tot_len = bpf_ntohs(iph->tot_len);
-	fib.ipv4_src = iph->saddr;
-	fib.ipv4_dst = iph->daddr;
+	return bpf_fib_lookup(ctx, fib, sizeof(*fib), 0) == BPF_FIB_LKUP_RET_SUCCESS;
+}
 
-	int rc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
-	if (rc != BPF_FIB_LKUP_RET_SUCCESS && rc != BPF_FIB_LKUP_RET_NO_NEIGH) {
-		stats_inc(ST_FIB_FAIL);
-		return XDP_PASS;
-	}
+static __always_inline int send_fib(struct ethhdr *eth,
+				    const struct bpf_fib_lookup *fib)
+{
+	__builtin_memcpy(eth->h_dest,   fib->dmac, sizeof(eth->h_dest));
+	__builtin_memcpy(eth->h_source, fib->smac, sizeof(eth->h_source));
 
-	long r = bpf_redirect_neigh(fib.ifindex, NULL, 0, 0);
-	if (r == XDP_REDIRECT) {
+	if (bpf_redirect(fib->ifindex, 0) == XDP_REDIRECT) {
 		stats_inc(ST_TX);
 		return XDP_REDIRECT;
 	}
-
 	stats_inc(ST_FIB_FAIL);
 	return XDP_PASS;
 }
@@ -363,12 +372,18 @@ int xdp_lb(struct xdp_md *ctx) {
 		.proto = proto,
 	};
 
-	/* 1. Existing flow (forward or reverse): apply the stored rewrite. */
 	struct ct_val *cv = bpf_map_lookup_elem(&lb_conntrack, &k);
 	if (cv) {
-		rewrite_packet(iph, l4, &k, cv);
+		struct bpf_fib_lookup fib = {};
+
+		if (!fib_resolve(ctx, iph, cv, &fib)) {
+			stats_inc(ST_FIB_FAIL);
+			return XDP_PASS;
+		}
+		if (rewrite_packet(data_end, iph, l4, &k, cv))
+			return XDP_PASS;
 		stats_inc(ST_CT_HIT);
-		return do_redirect(ctx, iph);
+		return send_fib(eth, &fib);
 	}
 
 	/* 2. New flow: only if we have a service for this VIP:port:proto. */
@@ -383,16 +398,22 @@ int xdp_lb(struct xdp_md *ctx) {
 		return XDP_PASS;
 	}
 
-	struct ct_key fkey;
-	struct ct_val fval;
+	struct ct_key fkey = {};
+	struct ct_val fval = {};
 	if (!new_flow(iph, sport, dport, svc, &fkey, &fval)) {
 		stats_inc(ST_SNAT_FAIL);
 		return XDP_DROP;
 	}
 
-	rewrite_packet(iph, l4, &fkey, &fval);
+	struct bpf_fib_lookup fib = {};
+	if (!fib_resolve(ctx, iph, &fval, &fib)) {
+		stats_inc(ST_FIB_FAIL);
+		return XDP_PASS;
+	}
+	if (rewrite_packet(data_end, iph, l4, &fkey, &fval))
+		return XDP_PASS;
 	stats_inc(ST_NEW_FLOW);
-	return do_redirect(ctx, iph);
+	return send_fib(eth, &fib);
 }
 
 char LICENSE[] SEC("license") = "GPL";
