@@ -105,7 +105,11 @@ func ping(ip net.IP) error {
 	if err != nil {
 		return fmt.Errorf("failed to create connection: %w", err)
 	}
-	defer conn.Close()
+	defer func() {
+		if err := conn.Close(); err != nil {
+			slog.Warn("failed to close connection", "ip", ip.String(), "port", pingPort, "err", err)
+		}
+	}()
 	_, err = conn.Write([]byte("neighbor-probe"))
 	if err != nil {
 		return fmt.Errorf("failed to resolve neighbors: %w", err)

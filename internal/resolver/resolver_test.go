@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"github.com/zapi-web/micro-metallb/internal/domain"
 )
 
@@ -54,11 +55,6 @@ func TestNew(t *testing.T) {
 			require.Equal(t, tt.interval, res.interval)
 		})
 	}
-}
-
-func TestResolver_Concurency(t *testing.T) {
-	const gorutineCount = 100
-
 }
 
 func TestUpsertService(t *testing.T) {
