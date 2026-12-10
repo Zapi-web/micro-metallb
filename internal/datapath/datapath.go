@@ -1,6 +1,7 @@
 package datapath
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -23,9 +24,27 @@ type Manager struct {
 	objs      xdpLbObjects
 	link      link.Link
 	closeOnce sync.Once
+	resolver  Resolver
 }
 
-func New(iface string) (*Manager, error) {
+type Stats struct {
+	Rx       uint64
+	CtHit    uint64
+	NewFlow  uint64
+	Tx       uint64
+	NoSvc    uint64
+	SnatFail uint64
+	Frag     uint64
+	FibFail  uint64
+}
+
+type Resolver interface {
+	Run(ctx context.Context)
+	UpsertService(domain.Service)
+	DeleteService(domain.Service)
+}
+
+func New(ctx context.Context, iface string, resolver Resolver) (*Manager, error) {
 	ifi, err := net.InterfaceByName(iface)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get interface %q: %w", iface, err)
@@ -47,11 +66,14 @@ func New(iface string) (*Manager, error) {
 		}
 		return nil, fmt.Errorf("failed to attach XDP: %w", err)
 	}
+	m := &Manager{
+		objs:     objs,
+		link:     tp,
+		resolver: resolver,
+	}
+	go m.resolver.Run(ctx)
 
-	return &Manager{
-		objs: objs,
-		link: tp,
-	}, nil
+	return m, nil
 }
 
 func (m *Manager) UpsertService(s domain.Service) error {
@@ -80,7 +102,12 @@ func (m *Manager) UpsertService(s domain.Service) error {
 		val.Backends[i].Port = bpfHtons(b.Port)
 	}
 
-	return m.objs.LbServices.Put(&key, &val)
+	if err := m.objs.LbServices.Put(&key, &val); err != nil {
+		return err
+	}
+	m.resolver.UpsertService(s)
+
+	return nil
 }
 
 func (m *Manager) DeleteService(s domain.Service) error {
@@ -93,6 +120,7 @@ func (m *Manager) DeleteService(s domain.Service) error {
 	if err := m.objs.LbServices.Delete(&key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return err
 	}
+	m.resolver.DeleteService(s)
 	return nil
 }
 
@@ -114,6 +142,26 @@ func (m *Manager) SetConfig(snatIP netip.Addr, portMin, portMax uint16) error {
 	}
 
 	return m.objs.LbCfg.Put(uint32(0), &cfg)
+}
+
+func (m *Manager) Stats() (Stats, error) {
+	var perCPU []xdpLbLbStats
+	if err := m.objs.LbStats.Lookup(uint32(0), &perCPU); err != nil {
+		return Stats{}, fmt.Errorf("failed to read stats: %w", err)
+	}
+
+	var s Stats
+	for _, v := range perCPU {
+		s.Rx += v.Rx
+		s.CtHit += v.CtHit
+		s.NewFlow += v.NewFlow
+		s.Tx += v.Tx
+		s.NoSvc += v.NoSvc
+		s.SnatFail += v.SnatFail
+		s.Frag += v.Frag
+		s.FibFail += v.FibFail
+	}
+	return s, nil
 }
 
 func (m *Manager) Close() error {

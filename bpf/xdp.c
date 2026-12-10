@@ -216,7 +216,7 @@ static __always_inline int fib_resolve(struct xdp_md *ctx, struct iphdr *iph,
 	fib->l4_protocol = iph->protocol;
 	fib->tot_len     = bpf_ntohs(iph->tot_len);
 	fib->ifindex     = ctx->ingress_ifindex;
-	fib->ipv4_src    = nw->saddr;   /* кортеж после NAT */
+	fib->ipv4_src    = nw->saddr;
 	fib->ipv4_dst    = nw->daddr;
 
 	return bpf_fib_lookup(ctx, fib, sizeof(*fib), 0) == BPF_FIB_LKUP_RET_SUCCESS;
@@ -228,17 +228,16 @@ static __always_inline int send_fib(struct ethhdr *eth,
 	__builtin_memcpy(eth->h_dest,   fib->dmac, sizeof(eth->h_dest));
 	__builtin_memcpy(eth->h_source, fib->smac, sizeof(eth->h_source));
 
-	if (bpf_redirect(fib->ifindex, 0) == XDP_REDIRECT) {
-		stats_inc(ST_TX);
-		return XDP_REDIRECT;
-	}
-	stats_inc(ST_FIB_FAIL);
-	return XDP_PASS;
+	stats_inc(ST_TX);
+	return XDP_TX;
 }
 
-/* Pick a backend (RR), allocate a SNAT port, create both ct entries.
- * On success returns 1 and fills fkey/fval with the new-flow rewrite. */
-static __always_inline int new_flow(struct iphdr *iph, __be16 sport, __be16 dport, struct lb_service *svc, struct ct_key *fkey, struct ct_val *fval) {
+static __always_inline int select_target(struct iphdr *iph, __be16 sport, __be16 dport,
+					 struct lb_service *svc, struct ct_key *fkey,
+					 struct ct_val *fval, struct ct_key *rkey,
+					 struct ct_val *rval, __u16 *pmin,
+					 __u16 *pmax, __u32 *off)
+{
 	__u32 count = svc->count;
 	if (count == 0 || count > MAX_BACKENDS)
 		return 0;
@@ -255,54 +254,61 @@ static __always_inline int new_flow(struct iphdr *iph, __be16 sport, __be16 dpor
 	if (!cfg || !cfg->snat_ip)
 		return 0;
 
+	__u16 lo = bpf_ntohs(cfg->port_min);
+	__u16 hi = bpf_ntohs(cfg->port_max);
+	if (hi < lo || lo == 0)
+		return 0;
+
 	fkey->saddr = iph->saddr;
 	fkey->daddr = iph->daddr;
 	fkey->sport = sport;
 	fkey->dport = dport;
 	fkey->proto = iph->protocol;
 
-	struct ct_key rkey = {
-		.saddr = be->ip,
-		.daddr = cfg->snat_ip,
-		.sport = be->port,
-		.proto = iph->protocol,
-	};
-	struct ct_val rval = {
-		.saddr = iph->daddr,   /* VIP */
-		.daddr = iph->saddr,   /* client */
-		.sport = dport,        /* service port */
-		.dport = sport,        /* client port */
-	};
-
-	__u16 pmin = bpf_ntohs(cfg->port_min);
-	__u16 pmax = bpf_ntohs(cfg->port_max);
-	if (pmax < pmin || pmin == 0)
-		return 0;
-	__u32 range = (__u32)(pmax - pmin) + 1;
-
-	__u32 off = flow_hash(iph->saddr, iph->daddr, sport, dport,
-			      iph->protocol) % range;
-
-	fval->saddr = cfg->snat_ip;
-	fval->daddr = be->ip;
+	fval->saddr = cfg->snat_ip;   /* SNAT_IP */
+	fval->daddr = be->ip;         /* backend */
 	fval->dport = be->port;
+
+	rkey->saddr = be->ip;
+	rkey->daddr = cfg->snat_ip;
+	rkey->sport = be->port;
+	rkey->proto = iph->protocol;
+
+	rval->saddr = iph->daddr;   /* VIP */
+	rval->daddr = iph->saddr;   /* client */
+	rval->sport = dport;        /* service port */
+	rval->dport = sport;        /* client port */
+
+	*pmin = lo;
+	*pmax = hi;
+	*off  = flow_hash(iph->saddr, iph->daddr, sport, dport, iph->protocol)
+		% ((__u32)(hi - lo) + 1);
+
+	return 1;
+}
+
+static __always_inline int commit_flow(struct ct_key *fkey, struct ct_val *fval,
+				       struct ct_key *rkey, struct ct_val *rval,
+				       __u16 pmin, __u16 pmax, __u32 off)
+{
+	__u32 range = (__u32)(pmax - pmin) + 1;
 
 #pragma unroll
 	for (int i = 0; i < CT_PROBE_MAX; i++) {
 		__u16 p = pmin + (__u16)((off + (__u32)i) % range);
 		__be16 np = bpf_htons(p);
 
-		rkey.dport = np;
+		rkey->dport = np;
 		fval->sport = np;
 
 		/* Reverse entry first: it claims the SNAT port. */
-		if (bpf_map_update_elem(&lb_conntrack, &rkey, &rval, BPF_NOEXIST) != 0)
+		if (bpf_map_update_elem(&lb_conntrack, rkey, rval, BPF_NOEXIST) != 0)
 			continue;
 
 		/* Forward entry; if a concurrent CPU won the race, use its value. */
 		if (bpf_map_update_elem(&lb_conntrack, fkey, fval, BPF_NOEXIST) != 0) {
 			struct ct_val *ex = bpf_map_lookup_elem(&lb_conntrack, fkey);
-			bpf_map_delete_elem(&lb_conntrack, &rkey);
+			bpf_map_delete_elem(&lb_conntrack, rkey);
 			if (!ex)
 				return 0;
 			*fval = *ex;
@@ -400,7 +406,13 @@ int xdp_lb(struct xdp_md *ctx) {
 
 	struct ct_key fkey = {};
 	struct ct_val fval = {};
-	if (!new_flow(iph, sport, dport, svc, &fkey, &fval)) {
+	struct ct_key rkey = {};
+	struct ct_val rval = {};
+	__u16 pmin = 0, pmax = 0;
+	__u32 off = 0;
+
+	if (!select_target(iph, sport, dport, svc, &fkey, &fval, &rkey, &rval,
+			   &pmin, &pmax, &off)) {
 		stats_inc(ST_SNAT_FAIL);
 		return XDP_DROP;
 	}
@@ -410,6 +422,12 @@ int xdp_lb(struct xdp_md *ctx) {
 		stats_inc(ST_FIB_FAIL);
 		return XDP_PASS;
 	}
+
+	if (!commit_flow(&fkey, &fval, &rkey, &rval, pmin, pmax, off)) {
+		stats_inc(ST_SNAT_FAIL);
+		return XDP_DROP;
+	}
+
 	if (rewrite_packet(data_end, iph, l4, &fkey, &fval))
 		return XDP_PASS;
 	stats_inc(ST_NEW_FLOW);
