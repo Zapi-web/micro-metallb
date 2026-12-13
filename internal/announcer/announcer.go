@@ -18,7 +18,8 @@ type Announcer struct {
 	cfg     Config
 	nextHop netip.Addr
 	speaker speaker
-	mu      sync.Mutex
+	mu      sync.Mutex // guards held
+	opMu    sync.Mutex // serializes announce/withdraw/reconnect operations
 	held    map[netip.Addr]struct{}
 	started atomic.Bool
 }
@@ -94,6 +95,13 @@ func (a *Announcer) Announce(vip netip.Addr) error {
 		return fmt.Errorf("vip %s must be IPv4", vip)
 	}
 
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	if a.isAnnounced(vip) {
+		return nil
+	}
+
 	if err := a.speaker.addPath(prefix(vip), a.nextHop); err != nil {
 		return fmt.Errorf("failed to add bgp path: %w", err)
 	}
@@ -113,6 +121,13 @@ func (a *Announcer) Withdraw(vip netip.Addr) error {
 		return fmt.Errorf("vip %s must be IPv4", vip)
 	}
 
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	if !a.isAnnounced(vip) {
+		return nil
+	}
+
 	if err := a.speaker.deletePath(prefix(vip), a.nextHop); err != nil {
 		return fmt.Errorf("failed to delete bgp path: %w", err)
 	}
@@ -125,6 +140,9 @@ func (a *Announcer) Withdraw(vip netip.Addr) error {
 }
 
 func (a *Announcer) withdrawAll() error {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
 	a.mu.Lock()
 	vips := make([]netip.Addr, 0, len(a.held))
 	for vip := range a.held {
@@ -148,6 +166,9 @@ func (a *Announcer) withdrawAll() error {
 }
 
 func (a *Announcer) onSessionUp() {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
 	a.mu.Lock()
 	vips := make([]netip.Addr, 0, len(a.held))
 	for vip := range a.held {
@@ -160,6 +181,13 @@ func (a *Announcer) onSessionUp() {
 			slog.Warn("failed to re-announce vip", "vip", vip, "err", err)
 		}
 	}
+}
+
+func (a *Announcer) isAnnounced(vip netip.Addr) bool {
+	a.mu.Lock()
+	_, ok := a.held[vip]
+	a.mu.Unlock()
+	return ok
 }
 
 func prefix(vip netip.Addr) netip.Prefix { return netip.PrefixFrom(vip, vipBits) }

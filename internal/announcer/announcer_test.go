@@ -182,6 +182,17 @@ func TestAnnounce(t *testing.T) {
 		require.ErrorContains(t, err, "failed to add bgp path")
 		require.NotContains(t, a.held, vip)
 	})
+
+	t.Run("does not call addPath when vip is already announced", func(t *testing.T) {
+		a, sp := newTestAnnouncer(t)
+		a.started.Store(true)
+		a.held[vip] = struct{}{}
+
+		require.NoError(t, a.Announce(vip))
+
+		sp.AssertNumberOfCalls(t, "addPath", 0)
+		require.Contains(t, a.held, vip)
+	})
 }
 
 func TestWithdraw(t *testing.T) {
@@ -223,6 +234,30 @@ func TestWithdraw(t *testing.T) {
 		err := a.Withdraw(vip)
 		require.ErrorContains(t, err, "failed to delete bgp path")
 		require.Contains(t, a.held, vip)
+	})
+
+	t.Run("does not call deletePath when vip is not announced", func(t *testing.T) {
+		a, sp := newTestAnnouncer(t)
+		a.started.Store(true)
+
+		require.NoError(t, a.Withdraw(vip))
+
+		sp.AssertNumberOfCalls(t, "deletePath", 0)
+		require.NotContains(t, a.held, vip)
+	})
+
+	t.Run("calls deletePath once when withdrawn twice", func(t *testing.T) {
+		a, sp := newTestAnnouncer(t)
+		a.started.Store(true)
+		a.held[vip] = struct{}{}
+
+		sp.On("deletePath", prefix(vip), a.nextHop).Return(nil).Once()
+
+		require.NoError(t, a.Withdraw(vip))
+		require.NoError(t, a.Withdraw(vip))
+
+		sp.AssertNumberOfCalls(t, "deletePath", 1)
+		require.NotContains(t, a.held, vip)
 	})
 }
 
