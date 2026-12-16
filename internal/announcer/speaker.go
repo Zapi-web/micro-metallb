@@ -133,11 +133,18 @@ func (s *gobgpSpeaker) watchPeerState(ctx context.Context, onUp func()) error {
 
 	err := s.server.WatchEvent(ctx, server.WatchEventMessageCallbacks{
 		OnPeerUpdate: func(ev *apiutil.WatchEventMessage_PeerEvent, _ time.Time) {
-			if ev.Type == apiutil.PEER_EVENT_STATE && ev.Peer.State.SessionState == bgp.BGP_FSM_ESTABLISHED {
+			if ev.Type != apiutil.PEER_EVENT_STATE {
+				return
+			}
+			peer := ev.Peer.Conf.NeighborAddress.String()
+			state := ev.Peer.State.SessionState.String()
+			slog.Debug("peer state changed", "peer", peer, "state", state)
+			if ev.Peer.State.SessionState == bgp.BGP_FSM_ESTABLISHED {
+				slog.Info("peer session established", "peer", peer)
 				onUp()
 			}
 		},
-	})
+	}, server.WatchPeer())
 	if err != nil {
 		return fmt.Errorf("failed to watch peer state: %w", err)
 	}

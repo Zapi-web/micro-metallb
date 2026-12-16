@@ -8,20 +8,25 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
-const vipBits = 32
+const (
+	vipBits                = 32
+	defaultShutdownTimeout = 3 * time.Second
+)
 
 var ErrAnnouncerIsNotStarted = errors.New("announcer is not started")
 
 type Announcer struct {
-	cfg     Config
-	nextHop netip.Addr
-	speaker speaker
-	mu      sync.Mutex // guards held
-	opMu    sync.Mutex // serializes announce/withdraw/reconnect operations
-	held    map[netip.Addr]struct{}
-	started atomic.Bool
+	cfg             Config
+	nextHop         netip.Addr
+	speaker         speaker
+	shutdownTimeout time.Duration
+	startMu         sync.Mutex // serializes Run/Stop transitions
+	opMu            sync.Mutex // guards held and serializes check→gobgp→mutate
+	held            map[netip.Addr]struct{}
+	started         atomic.Bool
 }
 
 type Peer struct {
@@ -36,20 +41,31 @@ type Config struct {
 	Peers      []Peer
 }
 
-func New(cfg Config, nextHop netip.Addr) (*Announcer, error) {
+func New(cfg Config, nextHop netip.Addr, shutdownTimeout time.Duration) (*Announcer, error) {
 	if !nextHop.Is4() {
 		return nil, fmt.Errorf("next-hop must be IPv4, got %s", nextHop.String())
 	}
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = defaultShutdownTimeout
+	}
 
 	return &Announcer{
-		cfg:     cfg,
-		nextHop: nextHop,
-		speaker: newGobgpSpeaker(),
-		held:    make(map[netip.Addr]struct{}),
+		cfg:             cfg,
+		nextHop:         nextHop,
+		shutdownTimeout: shutdownTimeout,
+		speaker:         newGobgpSpeaker(),
+		held:            make(map[netip.Addr]struct{}),
 	}, nil
 }
 
 func (a *Announcer) Run(ctx context.Context) error {
+	a.startMu.Lock()
+	defer a.startMu.Unlock()
+
+	if a.started.Load() {
+		return errors.New("already started")
+	}
+
 	if err := a.speaker.startBgp(ctx, a.cfg); err != nil {
 		return fmt.Errorf("failed to start bgp: %w", err)
 	}
@@ -68,10 +84,22 @@ func (a *Announcer) Run(ctx context.Context) error {
 
 	a.started.Store(true)
 
-	<-ctx.Done()
+	return nil
+}
+
+func (a *Announcer) Stop() error {
+	a.startMu.Lock()
+	defer a.startMu.Unlock()
+
+	if old := a.started.Swap(false); !old {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), a.shutdownTimeout)
+	defer cancel()
 
 	errWithdraw := a.withdrawAll()
-	errStop := a.speaker.stop(context.Background())
+	errStop := a.speaker.stop(ctx)
 
 	var errs []error
 	if errWithdraw != nil {
@@ -88,9 +116,6 @@ func (a *Announcer) Run(ctx context.Context) error {
 }
 
 func (a *Announcer) Announce(vip netip.Addr) error {
-	if !a.started.Load() {
-		return ErrAnnouncerIsNotStarted
-	}
 	if !vip.Is4() {
 		return fmt.Errorf("vip %s must be IPv4", vip)
 	}
@@ -98,6 +123,9 @@ func (a *Announcer) Announce(vip netip.Addr) error {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
 
+	if !a.started.Load() {
+		return ErrAnnouncerIsNotStarted
+	}
 	if a.isAnnounced(vip) {
 		return nil
 	}
@@ -106,17 +134,13 @@ func (a *Announcer) Announce(vip netip.Addr) error {
 		return fmt.Errorf("failed to add bgp path: %w", err)
 	}
 
-	a.mu.Lock()
+	slog.Debug("announced vip", "vip", vip.String(), "next_hop", a.nextHop.String())
 	a.held[vip] = struct{}{}
-	a.mu.Unlock()
 
 	return nil
 }
 
 func (a *Announcer) Withdraw(vip netip.Addr) error {
-	if !a.started.Load() {
-		return ErrAnnouncerIsNotStarted
-	}
 	if !vip.Is4() {
 		return fmt.Errorf("vip %s must be IPv4", vip)
 	}
@@ -124,6 +148,9 @@ func (a *Announcer) Withdraw(vip netip.Addr) error {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
 
+	if !a.started.Load() {
+		return ErrAnnouncerIsNotStarted
+	}
 	if !a.isAnnounced(vip) {
 		return nil
 	}
@@ -132,9 +159,8 @@ func (a *Announcer) Withdraw(vip netip.Addr) error {
 		return fmt.Errorf("failed to delete bgp path: %w", err)
 	}
 
-	a.mu.Lock()
+	slog.Debug("withdrew vip", "vip", vip.String(), "next_hop", a.nextHop.String())
 	delete(a.held, vip)
-	a.mu.Unlock()
 
 	return nil
 }
@@ -143,13 +169,11 @@ func (a *Announcer) withdrawAll() error {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
 
-	a.mu.Lock()
 	vips := make([]netip.Addr, 0, len(a.held))
 	for vip := range a.held {
 		vips = append(vips, vip)
 	}
 	a.held = make(map[netip.Addr]struct{})
-	a.mu.Unlock()
 
 	errs := make([]error, 0)
 	for _, vip := range vips {
@@ -169,24 +193,22 @@ func (a *Announcer) onSessionUp() {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
 
-	a.mu.Lock()
 	vips := make([]netip.Addr, 0, len(a.held))
 	for vip := range a.held {
 		vips = append(vips, vip)
 	}
-	a.mu.Unlock()
 
 	for _, vip := range vips {
 		if err := a.speaker.addPath(prefix(vip), a.nextHop); err != nil {
 			slog.Warn("failed to re-announce vip", "vip", vip, "err", err)
+			continue
 		}
+		slog.Debug("re-announced vip", "vip", vip.String(), "next_hop", a.nextHop.String())
 	}
 }
 
 func (a *Announcer) isAnnounced(vip netip.Addr) bool {
-	a.mu.Lock()
 	_, ok := a.held[vip]
-	a.mu.Unlock()
 	return ok
 }
 

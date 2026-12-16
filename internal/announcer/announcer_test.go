@@ -16,10 +16,11 @@ func newTestAnnouncer(t *testing.T) (*Announcer, *mockSpeaker) {
 
 	sp := newMockSpeaker(t)
 	a := &Announcer{
-		cfg:     Config{LocalASN: 64512, RouterID: netip.MustParseAddr("10.0.0.1")},
-		nextHop: netip.MustParseAddr("10.0.0.1"),
-		speaker: sp,
-		held:    make(map[netip.Addr]struct{}),
+		cfg:             Config{LocalASN: 64512, RouterID: netip.MustParseAddr("10.0.0.1")},
+		nextHop:         netip.MustParseAddr("10.0.0.1"),
+		speaker:         sp,
+		shutdownTimeout: time.Second,
+		held:            make(map[netip.Addr]struct{}),
 	}
 
 	return a, sp
@@ -44,7 +45,7 @@ func TestNew(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			a, err := New(Config{}, netip.MustParseAddr(tt.nextHop))
+			a, err := New(Config{}, netip.MustParseAddr(tt.nextHop), 3*time.Second)
 
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
@@ -55,35 +56,40 @@ func TestNew(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, a)
 			require.Equal(t, netip.MustParseAddr(tt.nextHop), a.nextHop)
+			require.Equal(t, 3*time.Second, a.shutdownTimeout)
 			require.NotNil(t, a.speaker)
 			require.Empty(t, a.held)
 		})
 	}
+
+	t.Run("defaults non-positive shutdown timeout", func(t *testing.T) {
+		a, err := New(Config{}, netip.MustParseAddr("10.0.0.1"), 0)
+		require.NoError(t, err)
+		require.Equal(t, defaultShutdownTimeout, a.shutdownTimeout)
+	})
 }
 
 func TestRun(t *testing.T) {
-	t.Run("starts, blocks until cancel, then withdraws and stops", func(t *testing.T) {
+	t.Run("starts bgp, watches peers and adds configured peers", func(t *testing.T) {
 		a, sp := newTestAnnouncer(t)
 		peer := Peer{Address: netip.MustParseAddr("10.0.0.2"), ASN: 65001}
 		a.cfg.Peers = []Peer{peer}
-		vip := netip.MustParseAddr("192.168.1.10")
-		a.held[vip] = struct{}{}
 
 		sp.On("startBgp", mock.Anything, mock.Anything).Return(nil).Once()
 		sp.On("watchPeerState", mock.Anything, mock.Anything).Return(nil).Once()
 		sp.On("addPeer", mock.Anything, peer).Return(nil).Once()
-		sp.On("deletePath", prefix(vip), a.nextHop).Return(nil).Once()
-		sp.On("stop", mock.Anything).Return(nil).Once()
 
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan error, 1)
-		go func() { done <- a.Run(ctx) }()
+		require.NoError(t, a.Run(context.Background()))
+		require.True(t, a.started.Load())
+	})
 
-		require.Eventually(t, a.started.Load, time.Second, time.Millisecond)
+	t.Run("does not start twice", func(t *testing.T) {
+		a, sp := newTestAnnouncer(t)
+		a.started.Store(true)
 
-		cancel()
-		require.NoError(t, <-done)
-		require.Empty(t, a.held)
+		err := a.Run(context.Background())
+		require.ErrorContains(t, err, "already started")
+		sp.AssertNotCalled(t, "startBgp", mock.Anything, mock.Anything)
 	})
 
 	t.Run("returns error when startBgp fails", func(t *testing.T) {
@@ -93,6 +99,7 @@ func TestRun(t *testing.T) {
 
 		err := a.Run(context.Background())
 		require.ErrorContains(t, err, "failed to start bgp")
+		require.False(t, a.started.Load())
 	})
 
 	t.Run("stops speaker when watchPeerState fails", func(t *testing.T) {
@@ -104,6 +111,7 @@ func TestRun(t *testing.T) {
 
 		err := a.Run(context.Background())
 		require.ErrorContains(t, err, "failed to watch peer state")
+		require.False(t, a.started.Load())
 	})
 
 	t.Run("stops speaker when addPeer fails", func(t *testing.T) {
@@ -117,29 +125,63 @@ func TestRun(t *testing.T) {
 
 		err := a.Run(context.Background())
 		require.ErrorContains(t, err, "failed to add")
+		require.False(t, a.started.Load())
+	})
+}
+
+func TestStop(t *testing.T) {
+	t.Run("is a no-op when not started", func(t *testing.T) {
+		a, sp := newTestAnnouncer(t)
+
+		require.NoError(t, a.Stop())
+
+		sp.AssertNotCalled(t, "deletePath", mock.Anything, mock.Anything)
+		sp.AssertNotCalled(t, "stop", mock.Anything)
+		require.False(t, a.started.Load())
 	})
 
-	t.Run("joins withdraw and stop errors on shutdown", func(t *testing.T) {
+	t.Run("withdraws held vips and stops speaker", func(t *testing.T) {
 		a, sp := newTestAnnouncer(t)
 		vip := netip.MustParseAddr("192.168.1.10")
 		a.held[vip] = struct{}{}
+		a.started.Store(true)
 
-		sp.On("startBgp", mock.Anything, mock.Anything).Return(nil).Once()
-		sp.On("watchPeerState", mock.Anything, mock.Anything).Return(nil).Once()
+		sp.On("deletePath", prefix(vip), a.nextHop).Return(nil).Once()
+		sp.On("stop", mock.Anything).Return(nil).Once()
+
+		require.NoError(t, a.Stop())
+		require.Empty(t, a.held)
+		require.False(t, a.started.Load())
+		sp.AssertNumberOfCalls(t, "deletePath", 1)
+		sp.AssertNumberOfCalls(t, "stop", 1)
+	})
+
+	t.Run("joins withdraw and stop errors", func(t *testing.T) {
+		a, sp := newTestAnnouncer(t)
+		vip := netip.MustParseAddr("192.168.1.10")
+		a.held[vip] = struct{}{}
+		a.started.Store(true)
+
 		sp.On("deletePath", prefix(vip), a.nextHop).Return(errors.New("delete failed")).Once()
 		sp.On("stop", mock.Anything).Return(errors.New("stop failed")).Once()
 
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan error, 1)
-		go func() { done <- a.Run(ctx) }()
-
-		require.Eventually(t, a.started.Load, time.Second, time.Millisecond)
-
-		cancel()
-		err := <-done
+		err := a.Stop()
 		require.ErrorContains(t, err, "failed to cleanup announcer")
 		require.ErrorContains(t, err, "withdraw")
 		require.ErrorContains(t, err, "stop speaker")
+		require.False(t, a.started.Load())
+	})
+
+	t.Run("is idempotent", func(t *testing.T) {
+		a, sp := newTestAnnouncer(t)
+		a.started.Store(true)
+
+		sp.On("stop", mock.Anything).Return(nil).Once()
+
+		require.NoError(t, a.Stop())
+		require.NoError(t, a.Stop())
+
+		sp.AssertNumberOfCalls(t, "stop", 1)
 	})
 }
 
