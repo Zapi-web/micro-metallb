@@ -1,0 +1,142 @@
+package speaker
+
+import (
+	"net/netip"
+	"testing"
+
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	"github.com/zapi-web/micro-metallb/internal/domain"
+	"github.com/zapi-web/micro-metallb/internal/speaker/mocks"
+	"github.com/zapi-web/micro-metallb/internal/utils"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	discoveryListers "k8s.io/client-go/listers/discovery/v1"
+	"k8s.io/client-go/tools/cache"
+)
+
+type fixture struct {
+	sp         *Speaker
+	svcIndexer cache.Indexer
+	epIndexer  cache.Indexer
+	manager    *mocks.DataManager
+	announcer  *mocks.VIPAnnouncer
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+
+	manager := mocks.NewDataManager(t)
+	announcer := mocks.NewVIPAnnouncer(t)
+	svcIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
+		cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+	})
+	epIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
+		cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+	})
+
+	sp := New(nil, manager, announcer, 1)
+	sp.svcLister = corelisters.NewServiceLister(svcIndexer)
+	sp.endpointLister = discoveryListers.NewEndpointSliceLister(epIndexer)
+
+	return &fixture{
+		sp:         sp,
+		svcIndexer: svcIndexer,
+		epIndexer:  epIndexer,
+		manager:    manager,
+		announcer:  announcer,
+	}
+}
+
+func (f *fixture) addService(t *testing.T, svc *corev1.Service) {
+	t.Helper()
+	require.NoError(t, f.svcIndexer.Add(svc))
+}
+
+func (f *fixture) addEndpointSlice(t *testing.T, slice *discoveryv1.EndpointSlice) {
+	t.Helper()
+	require.NoError(t, f.epIndexer.Add(slice))
+}
+
+func newTestService(mutators ...func(*corev1.Service)) *corev1.Service {
+	class := utils.LBClass
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: testNamespace,
+			Name:      testServiceName,
+		},
+		Spec: corev1.ServiceSpec{
+			Type:              corev1.ServiceTypeLoadBalancer,
+			LoadBalancerClass: &class,
+			Ports: []corev1.ServicePort{{
+				Name:       "http",
+				Protocol:   corev1.ProtocolTCP,
+				Port:       80,
+				TargetPort: intstr.FromInt32(8080),
+			}},
+		},
+		Status: corev1.ServiceStatus{
+			LoadBalancer: corev1.LoadBalancerStatus{
+				Ingress: []corev1.LoadBalancerIngress{{IP: testVIP}},
+			},
+		},
+	}
+
+	for _, mutate := range mutators {
+		mutate(svc)
+	}
+
+	return svc
+}
+
+func newEndpointSlice(ports []discoveryv1.EndpointPort, addresses ...string) *discoveryv1.EndpointSlice {
+	ready := true
+	terminating := false
+
+	return &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: testNamespace,
+			Name:      testServiceName + "-abc",
+			Labels: map[string]string{
+				discoveryv1.LabelServiceName: testServiceName,
+			},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Ports:       ports,
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses: addresses,
+			Conditions: discoveryv1.EndpointConditions{
+				Ready:       &ready,
+				Terminating: &terminating,
+			},
+		}},
+	}
+}
+
+func endpointPort(name string, protocol corev1.Protocol, port int32) discoveryv1.EndpointPort {
+	return discoveryv1.EndpointPort{
+		Name:     &name,
+		Protocol: &protocol,
+		Port:     &port,
+	}
+}
+
+func testDomainService(protocol uint8, port uint16, backends ...domain.Backend) domain.Service {
+	return domain.Service{
+		VIP:      netip.MustParseAddr(testVIP),
+		Protocol: protocol,
+		Port:     port,
+		Backends: backends,
+	}
+}
+
+func assertNoCalls(t *testing.T, f *fixture) {
+	t.Helper()
+	f.manager.AssertNotCalled(t, "UpsertService", mock.Anything)
+	f.manager.AssertNotCalled(t, "DeleteService", mock.Anything)
+	f.announcer.AssertNotCalled(t, "Announce", mock.Anything)
+	f.announcer.AssertNotCalled(t, "Withdraw", mock.Anything)
+}
