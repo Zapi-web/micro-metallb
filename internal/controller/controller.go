@@ -17,10 +17,11 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
+
+	"github.com/zapi-web/micro-metallb/internal/utils"
 )
 
 const workers = 1
-const lbClass = "micro-metallb"
 
 //go:generate mockery --name IPAM
 type IPAM interface {
@@ -61,26 +62,16 @@ func (m *MicroLB) Start(ctx context.Context) error {
 	serviceInformer := factory.Core().V1().Services().Informer()
 	m.svcLister = factory.Core().V1().Services().Lister()
 
-	enqueue := func(obj interface{}) {
-		key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(obj)
-		if err != nil {
-			slog.Warn("failed to extract key", "err", err)
-			return
-		}
-
-		m.queue.Add(key)
-	}
-
 	_, err := serviceInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: enqueue,
-		UpdateFunc: func(oldObj, newObj interface{}) {
-			enqueue(newObj)
+		AddFunc: m.enqueueService,
+		UpdateFunc: func(_, newObj any) {
+			m.enqueueService(newObj)
 		},
-		DeleteFunc: enqueue,
+		DeleteFunc: m.enqueueService,
 	})
 
 	if err != nil {
-		return fmt.Errorf("failed to add event handler: %w", err)
+		return fmt.Errorf("failed to add event handler to service: %w", err)
 	}
 
 	factory.Start(ctx.Done())
@@ -94,11 +85,9 @@ func (m *MicroLB) Start(ctx context.Context) error {
 	}
 
 	for i := 0; i < m.workersCount; i++ {
-		m.wg.Add(1)
-		go func() {
-			defer m.wg.Done()
+		m.wg.Go(func() {
 			m.runWorker(ctx)
-		}()
+		})
 	}
 
 	return nil
@@ -111,6 +100,10 @@ func (m *MicroLB) Stop() {
 	slog.Info("all workers drained successfully")
 }
 
+func (m *MicroLB) enqueueService(obj any) {
+	utils.EnqueueService(m.queue, obj)
+}
+
 func (m *MicroLB) ipamWarmUp() error {
 	services, err := m.svcLister.List(labels.Everything())
 	if err != nil {
@@ -118,7 +111,7 @@ func (m *MicroLB) ipamWarmUp() error {
 	}
 
 	for _, svc := range services {
-		if !isOurLoadBalancer(svc) || len(svc.Status.LoadBalancer.Ingress) == 0 {
+		if !utils.IsOurLoadBalancer(svc) || len(svc.Status.LoadBalancer.Ingress) == 0 {
 			continue
 		}
 		key, err := cache.MetaNamespaceKeyFunc(svc)
@@ -173,7 +166,7 @@ func (m *MicroLB) reconcileService(ctx context.Context, item string) error {
 	if err != nil {
 		return err
 	}
-	if !isOurLoadBalancer(svc) {
+	if !utils.IsOurLoadBalancer(svc) {
 		m.ipam.Release(item)
 		return nil
 	}
@@ -182,15 +175,19 @@ func (m *MicroLB) reconcileService(ctx context.Context, item string) error {
 		return nil
 	}
 
-	if len(svc.Status.LoadBalancer.Ingress) > 0 {
-		return nil
+	if len(svc.Status.LoadBalancer.Ingress) == 0 {
+		if _, err := m.allocateVIP(ctx, svc, item); err != nil {
+			return fmt.Errorf("failed to allocate ip: %w", err)
+		}
 	}
 
-	slog.Debug("received new loadBalancer", "key", item)
+	return nil
+}
 
+func (m *MicroLB) allocateVIP(ctx context.Context, svc *corev1.Service, item string) (netip.Addr, error) {
 	receivedIP, err := m.ipam.Allocate(item)
 	if err != nil {
-		return fmt.Errorf("failed to allocate IP to LoadBalancer %s: %w", item, err)
+		return netip.Addr{}, fmt.Errorf("failed to allocate IP to LoadBalancer %s: %w", item, err)
 	}
 
 	svc = svc.DeepCopy()
@@ -207,16 +204,8 @@ func (m *MicroLB) reconcileService(ctx context.Context, item string) error {
 	)
 
 	if err != nil {
-		return fmt.Errorf("failed to update service %s: %w", item, err)
+		return netip.Addr{}, fmt.Errorf("failed to update service %s: %w", item, err)
 	}
 
-	slog.Debug("successfully setted IP", "key", item, "ip", receivedIP.String())
-	return nil
-}
-
-func isOurLoadBalancer(svc *corev1.Service) bool {
-	if svc.Spec.Type != corev1.ServiceTypeLoadBalancer {
-		return false
-	}
-	return svc.Spec.LoadBalancerClass != nil && *svc.Spec.LoadBalancerClass == lbClass
+	return receivedIP, nil
 }
