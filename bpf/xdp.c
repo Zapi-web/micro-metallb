@@ -65,6 +65,7 @@ struct lb_stats {
 	__u64 snat_fail; // could not allocate a SNAT port
 	__u64 frag;      // fragmented (unsupported, passed through)
 	__u64 fib_fail;  // no route / redirect failed
+	__u64 local_pass; // delivered through host stack (local backend / non-ingress route)
 };
 
 struct {
@@ -104,6 +105,7 @@ enum {
 	ST_SNAT_FAIL,
 	ST_FRAG,
 	ST_FIB_FAIL,
+	ST_LOCAL_PASS,
 };
 
 static __always_inline void stats_inc(__u32 idx) {
@@ -121,6 +123,7 @@ static __always_inline void stats_inc(__u32 idx) {
 	case ST_SNAT_FAIL: st->snat_fail++; break;
 	case ST_FRAG:      st->frag++;      break;
 	case ST_FIB_FAIL:  st->fib_fail++;  break;
+	case ST_LOCAL_PASS: st->local_pass++; break;
 	}
 }
 
@@ -207,6 +210,12 @@ static __always_inline int rewrite_packet(void *data_end, struct iphdr *iph, voi
 	return 0;
 }
 
+enum {
+	FIB_OK = 0,    // route via ingress_ifindex, safe to redirect
+	FIB_LOCAL = 1, // local backend or route via another interface: pass to stack
+	FIB_FAIL = 2,  // no usable route
+};
+
 static __always_inline int fib_resolve(struct xdp_md *ctx, struct iphdr *iph,
 				       const struct ct_val *nw,
 				       struct bpf_fib_lookup *fib)
@@ -219,7 +228,14 @@ static __always_inline int fib_resolve(struct xdp_md *ctx, struct iphdr *iph,
 	fib->ipv4_src    = nw->saddr;
 	fib->ipv4_dst    = nw->daddr;
 
-	return bpf_fib_lookup(ctx, fib, sizeof(*fib), 0) == BPF_FIB_LKUP_RET_SUCCESS;
+	int ret = bpf_fib_lookup(ctx, fib, sizeof(*fib), 0);
+	if (ret == BPF_FIB_LKUP_RET_NOT_FWDED)
+		return FIB_LOCAL;
+	if (ret != BPF_FIB_LKUP_RET_SUCCESS)
+		return FIB_FAIL;
+	if (fib->ifindex != ctx->ingress_ifindex)
+		return FIB_LOCAL;
+	return FIB_OK;
 }
 
 static __always_inline int send_fib(struct ethhdr *eth,
@@ -382,7 +398,7 @@ int xdp_lb(struct xdp_md *ctx) {
 	if (cv) {
 		struct bpf_fib_lookup fib = {};
 
-		if (!fib_resolve(ctx, iph, cv, &fib)) {
+		if (fib_resolve(ctx, iph, cv, &fib) != FIB_OK) {
 			stats_inc(ST_FIB_FAIL);
 			return XDP_PASS;
 		}
@@ -418,7 +434,12 @@ int xdp_lb(struct xdp_md *ctx) {
 	}
 
 	struct bpf_fib_lookup fib = {};
-	if (!fib_resolve(ctx, iph, &fval, &fib)) {
+	int fib_rc = fib_resolve(ctx, iph, &fval, &fib);
+	if (fib_rc == FIB_LOCAL) {
+		stats_inc(ST_LOCAL_PASS);
+		return XDP_PASS;
+	}
+	if (fib_rc != FIB_OK) {
 		stats_inc(ST_FIB_FAIL);
 		return XDP_PASS;
 	}

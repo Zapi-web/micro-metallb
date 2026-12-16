@@ -28,14 +28,15 @@ type Manager struct {
 }
 
 type Stats struct {
-	Rx       uint64
-	CtHit    uint64
-	NewFlow  uint64
-	Tx       uint64
-	NoSvc    uint64
-	SnatFail uint64
-	Frag     uint64
-	FibFail  uint64
+	Rx        uint64
+	CtHit     uint64
+	NewFlow   uint64
+	Tx        uint64
+	NoSvc     uint64
+	SnatFail  uint64
+	Frag      uint64
+	FibFail   uint64
+	LocalPass uint64
 }
 
 type Resolver interface {
@@ -160,6 +161,7 @@ func (m *Manager) Stats() (Stats, error) {
 		s.SnatFail += v.SnatFail
 		s.Frag += v.Frag
 		s.FibFail += v.FibFail
+		s.LocalPass += v.LocalPass
 	}
 	return s, nil
 }

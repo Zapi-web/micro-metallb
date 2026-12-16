@@ -61,15 +61,16 @@ type xdpLbLbService struct {
 }
 
 type xdpLbLbStats struct {
-	_        structs.HostLayout
-	Rx       uint64
-	CtHit    uint64
-	NewFlow  uint64
-	Tx       uint64
-	NoSvc    uint64
-	SnatFail uint64
-	Frag     uint64
-	FibFail  uint64
+	_         structs.HostLayout
+	Rx        uint64
+	CtHit     uint64
+	NewFlow   uint64
+	Tx        uint64
+	NoSvc     uint64
+	SnatFail  uint64
+	Frag      uint64
+	FibFail   uint64
+	LocalPass uint64
 }
 
 // Names of all BPF objects in the ELF.
