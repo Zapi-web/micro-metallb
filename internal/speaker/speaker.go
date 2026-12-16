@@ -1,0 +1,294 @@
+package speaker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"sync"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	discoveryListers "k8s.io/client-go/listers/discovery/v1"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
+
+	"github.com/zapi-web/micro-metallb/internal/domain"
+	"github.com/zapi-web/micro-metallb/internal/utils"
+)
+
+const workers = 1
+
+//go:generate mockery --name DataManager
+type DataManager interface {
+	UpsertService(s domain.Service) error
+	DeleteService(s domain.Service) error
+}
+
+//go:generate mockery --name VIPAnnouncer
+type VIPAnnouncer interface {
+	Announce(vip netip.Addr) error
+	Withdraw(vip netip.Addr) error
+}
+
+type Speaker struct {
+	clientSet      kubernetes.Interface
+	announcer      VIPAnnouncer
+	manager        DataManager
+	svcLister      corelisters.ServiceLister
+	endpointLister discoveryListers.EndpointSliceLister
+	queue          workqueue.TypedRateLimitingInterface[string]
+	programmed     map[string][]domain.Service
+	programmedMu   sync.Mutex
+	wg             sync.WaitGroup
+	workersCount   int
+}
+
+func New(clientSet kubernetes.Interface, dataManager DataManager, announcer VIPAnnouncer, workersCount int) *Speaker {
+	if workersCount <= 0 {
+		workersCount = workers
+	}
+
+	return &Speaker{
+		clientSet: clientSet,
+		manager:   dataManager,
+		announcer: announcer,
+		queue: workqueue.NewTypedRateLimitingQueue(
+			workqueue.NewTypedItemExponentialFailureRateLimiter[string](
+				5*time.Second,
+				5*time.Minute,
+			),
+		),
+		programmed:   make(map[string][]domain.Service),
+		workersCount: workersCount,
+	}
+}
+
+func (s *Speaker) Start(ctx context.Context) error {
+	factory := informers.NewSharedInformerFactory(s.clientSet, 0)
+	serviceInformer := factory.Core().V1().Services().Informer()
+	endpointInformer := factory.Discovery().V1().EndpointSlices().Informer()
+	s.svcLister = factory.Core().V1().Services().Lister()
+	s.endpointLister = factory.Discovery().V1().EndpointSlices().Lister()
+
+	_, err := serviceInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: s.enqueueService,
+		UpdateFunc: func(_, newObj any) {
+			s.enqueueService(newObj)
+		},
+		DeleteFunc: s.enqueueService,
+	})
+
+	if err != nil {
+		return fmt.Errorf("failed to add event handler to service: %w", err)
+	}
+
+	_, err = endpointInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: s.enqueueEndpointSlice,
+		UpdateFunc: func(_, newObj any) {
+			s.enqueueEndpointSlice(newObj)
+		},
+		DeleteFunc: s.enqueueEndpointSlice,
+	})
+
+	if err != nil {
+		return fmt.Errorf("failed to add event handler to endpointSlice: %w", err)
+	}
+
+	factory.Start(ctx.Done())
+
+	if !cache.WaitForCacheSync(ctx.Done(), serviceInformer.HasSynced, endpointInformer.HasSynced) {
+		return fmt.Errorf("failed to sync informer cache")
+	}
+
+	for i := 0; i < s.workersCount; i++ {
+		s.wg.Go(func() {
+			s.runWorker(ctx)
+		})
+	}
+
+	return nil
+}
+
+func (s *Speaker) Stop() {
+	slog.Info("shutting down queue...")
+	s.queue.ShutDown()
+	s.wg.Wait()
+	slog.Info("all workers drained successfully")
+}
+
+func (s *Speaker) enqueueService(obj any) {
+	utils.EnqueueService(s.queue, obj)
+}
+
+func (s *Speaker) enqueueEndpointSlice(obj any) {
+	utils.EnqueueEndpointSlice(s.queue, obj)
+}
+
+func (s *Speaker) reconcile(ctx context.Context, item string) error {
+	ns, name, err := cache.SplitMetaNamespaceKey(item)
+	if err != nil {
+		return nil
+	}
+
+	svc, err := s.svcLister.Services(ns).Get(name)
+	if apierrors.IsNotFound(err) {
+		return s.cleanup(item)
+	}
+	if err != nil {
+		return err
+	}
+	if !utils.IsOurLoadBalancer(svc) {
+		return s.cleanup(item)
+	}
+	if !svc.DeletionTimestamp.IsZero() {
+		return nil
+	}
+
+	var vip netip.Addr
+	if len(svc.Status.LoadBalancer.Ingress) == 0 {
+		slog.Debug("service has no VIP yet, waiting for controller", "key", item)
+		return nil
+	}
+
+	vip, err = netip.ParseAddr(svc.Status.LoadBalancer.Ingress[0].IP)
+	if err != nil {
+		return fmt.Errorf("invalid VIP in status: %w", err)
+	}
+
+	backends, err := utils.ListReadyBackends(s.endpointLister, svc)
+	if err != nil {
+		return fmt.Errorf("failed to get ready backend ips: %w", err)
+	}
+
+	var services []domain.Service
+	for i, port := range svc.Spec.Ports {
+		proto, ok := utils.ProtocolToNum(port.Protocol)
+		if !ok || i >= len(backends) {
+			continue
+		}
+
+		backs := backends[i]
+
+		if len(backs) == 0 {
+			if err := s.manager.DeleteService(domain.Service{
+				VIP:      vip,
+				Protocol: proto,
+				Port:     uint16(port.Port),
+			}); err != nil {
+				return fmt.Errorf("failed to delete service, need retry: %w", err)
+			}
+			continue
+		}
+
+		service := domain.Service{
+			VIP:      vip,
+			Protocol: proto,
+			Port:     uint16(port.Port),
+			Backends: backs,
+		}
+
+		if err := s.manager.UpsertService(service); err != nil {
+			return err
+		}
+		services = append(services, service)
+	}
+
+	s.programmedMu.Lock()
+	old := s.programmed[item]
+	s.programmedMu.Unlock()
+
+	var failed []domain.Service
+	for _, prev := range old {
+		if utils.ContainsService(services, prev) {
+			continue
+		}
+		if err := s.manager.DeleteService(prev); err != nil {
+			slog.Warn("failed to delete stale frontend, will retry", "key", item, "err", err)
+			failed = append(failed, prev)
+		}
+	}
+
+	s.programmedMu.Lock()
+	if len(failed) == 0 {
+		s.programmed[item] = services
+	} else {
+		next := make([]domain.Service, 0, len(services)+len(failed))
+		next = append(next, services...)
+		next = append(next, failed...)
+		s.programmed[item] = next
+	}
+	s.programmedMu.Unlock()
+
+	if len(failed) > 0 {
+		return fmt.Errorf("failed to delete %d stale frontend(s)", len(failed))
+	}
+
+	if len(services) > 0 {
+		if err := s.announcer.Announce(vip); err != nil {
+			return err
+		}
+	} else {
+		if err := s.announcer.Withdraw(vip); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (s *Speaker) runWorker(ctx context.Context) {
+	reconcile := func(item string) error {
+		defer s.queue.Done(item)
+		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return s.reconcile(reqCtx, item)
+	}
+
+	for {
+		item, shutdown := s.queue.Get()
+		if shutdown {
+			return
+		}
+
+		err := reconcile(item)
+		if err != nil {
+			slog.Error("failed to reconcile service", "key", item, "err", err)
+			s.queue.AddRateLimited(item)
+		} else {
+			s.queue.Forget(item)
+		}
+	}
+}
+
+func (s *Speaker) cleanup(item string) error {
+	s.programmedMu.Lock()
+	entries := s.programmed[item]
+	delete(s.programmed, item)
+	s.programmedMu.Unlock()
+
+	seen := make(map[netip.Addr]struct{}, len(entries))
+	var errs []error
+	for _, e := range entries {
+		if err := s.manager.DeleteService(e); err != nil {
+			errs = append(errs, err)
+		}
+		if _, ok := seen[e.VIP]; ok {
+			continue
+		}
+		seen[e.VIP] = struct{}{}
+		if err := s.announcer.Withdraw(e.VIP); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+
+	return nil
+}
