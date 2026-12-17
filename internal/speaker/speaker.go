@@ -35,10 +35,16 @@ type VIPAnnouncer interface {
 	Withdraw(vip netip.Addr) error
 }
 
+//go:generate mockery --name BackendChecker
+type BackendChecker interface {
+	GetStatus(domain.Backend) (bool, error)
+}
+
 type Speaker struct {
 	clientSet      kubernetes.Interface
 	announcer      VIPAnnouncer
 	manager        DataManager
+	checker        BackendChecker
 	svcLister      corelisters.ServiceLister
 	endpointLister discoveryListers.EndpointSliceLister
 	queue          workqueue.TypedRateLimitingInterface[string]
@@ -48,7 +54,7 @@ type Speaker struct {
 	workersCount   int
 }
 
-func New(clientSet kubernetes.Interface, dataManager DataManager, announcer VIPAnnouncer, workersCount int) *Speaker {
+func New(clientSet kubernetes.Interface, dataManager DataManager, announcer VIPAnnouncer, checker BackendChecker, workersCount int) *Speaker {
 	if workersCount <= 0 {
 		workersCount = workers
 	}
@@ -57,6 +63,7 @@ func New(clientSet kubernetes.Interface, dataManager DataManager, announcer VIPA
 		clientSet: clientSet,
 		manager:   dataManager,
 		announcer: announcer,
+		checker:   checker,
 		queue: workqueue.NewTypedRateLimitingQueue(
 			workqueue.NewTypedItemExponentialFailureRateLimiter[string](
 				5*time.Second,
@@ -172,7 +179,10 @@ func (s *Speaker) reconcile(ctx context.Context, item string) error {
 			continue
 		}
 
-		backs := backends[i]
+		backs, err := s.healthyBackends(backends[i])
+		if err != nil {
+			return fmt.Errorf("failed to check backend health: %w", err)
+		}
 
 		if len(backs) == 0 {
 			if err := s.manager.DeleteService(domain.Service{
@@ -239,6 +249,26 @@ func (s *Speaker) reconcile(ctx context.Context, item string) error {
 	}
 
 	return nil
+}
+
+func (s *Speaker) healthyBackends(backends []domain.Backend) ([]domain.Backend, error) {
+	healthy := make([]domain.Backend, 0, len(backends))
+
+	for _, backend := range backends {
+		alive, err := s.checker.GetStatus(backend)
+
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		if alive {
+			healthy = append(healthy, backend)
+		}
+	}
+
+	return healthy, nil
 }
 
 func (s *Speaker) runWorker(ctx context.Context) {
