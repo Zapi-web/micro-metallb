@@ -6,9 +6,6 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"github.com/zapi-web/micro-metallb/internal/domain"
-	"github.com/zapi-web/micro-metallb/internal/speaker/mocks"
-	"github.com/zapi-web/micro-metallb/internal/utils"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,6 +13,10 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	discoveryListers "k8s.io/client-go/listers/discovery/v1"
 	"k8s.io/client-go/tools/cache"
+
+	"github.com/zapi-web/micro-metallb/internal/domain"
+	"github.com/zapi-web/micro-metallb/internal/speaker/mocks"
+	"github.com/zapi-web/micro-metallb/internal/utils"
 )
 
 type fixture struct {
@@ -24,6 +25,7 @@ type fixture struct {
 	epIndexer  cache.Indexer
 	manager    *mocks.DataManager
 	announcer  *mocks.VIPAnnouncer
+	checker    *mocks.BackendChecker
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -31,6 +33,7 @@ func newFixture(t *testing.T) *fixture {
 
 	manager := mocks.NewDataManager(t)
 	announcer := mocks.NewVIPAnnouncer(t)
+	checker := mocks.NewBackendChecker(t)
 	svcIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
 		cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
 	})
@@ -38,7 +41,7 @@ func newFixture(t *testing.T) *fixture {
 		cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
 	})
 
-	sp := New(nil, manager, announcer, 1)
+	sp := New(nil, manager, announcer, checker, 1)
 	sp.svcLister = corelisters.NewServiceLister(svcIndexer)
 	sp.endpointLister = discoveryListers.NewEndpointSliceLister(epIndexer)
 
@@ -48,6 +51,7 @@ func newFixture(t *testing.T) *fixture {
 		epIndexer:  epIndexer,
 		manager:    manager,
 		announcer:  announcer,
+		checker:    checker,
 	}
 }
 
@@ -139,4 +143,5 @@ func assertNoCalls(t *testing.T, f *fixture) {
 	f.manager.AssertNotCalled(t, "DeleteService", mock.Anything)
 	f.announcer.AssertNotCalled(t, "Announce", mock.Anything)
 	f.announcer.AssertNotCalled(t, "Withdraw", mock.Anything)
+	f.checker.AssertNotCalled(t, "GetStatus", mock.Anything)
 }

@@ -42,19 +42,21 @@ func TestNew(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			manager := mocks.NewDataManager(t)
 			announcer := mocks.NewVIPAnnouncer(t)
+			checker := mocks.NewBackendChecker(t)
 
-			sp := New(nil, manager, announcer, tt.workers)
+			sp := New(nil, manager, announcer, checker, tt.workers)
 
 			require.Equal(t, tt.wantWorkers, sp.workersCount)
 			require.NotNil(t, sp.queue)
 			require.NotNil(t, sp.programmed)
+			require.Same(t, checker, sp.checker)
 		})
 	}
 }
 
 func TestStart(t *testing.T) {
-	t.Run("returns cache sync error when context is already cancelled", func(t *testing.T) {
-		sp := New(fake.NewSimpleClientset(), mocks.NewDataManager(t), mocks.NewVIPAnnouncer(t), 1)
+	t.Run("returns cache sync error when context is already canceled", func(t *testing.T) {
+		sp := New(fake.NewSimpleClientset(), mocks.NewDataManager(t), mocks.NewVIPAnnouncer(t), mocks.NewBackendChecker(t), 1)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
@@ -66,7 +68,7 @@ func TestStart(t *testing.T) {
 }
 
 func TestStop(t *testing.T) {
-	sp := New(nil, mocks.NewDataManager(t), mocks.NewVIPAnnouncer(t), 1)
+	sp := New(nil, mocks.NewDataManager(t), mocks.NewVIPAnnouncer(t), mocks.NewBackendChecker(t), 1)
 
 	sp.Stop()
 
@@ -175,6 +177,7 @@ func TestReconcile(t *testing.T) {
 		empty := testDomainService(domain.ProtoTCP, 80)
 		f.manager.On("DeleteService", empty).Return(nil).Once()
 		f.announcer.On("Withdraw", netip.MustParseAddr(testVIP)).Return(nil).Once()
+		f.checker.AssertNotCalled(t, "GetStatus", mock.Anything)
 
 		err := f.sp.reconcile(t.Context(), testKey)
 
@@ -207,6 +210,12 @@ func TestReconcile(t *testing.T) {
 			{IP: netip.MustParseAddr("10.0.0.1"), Port: 5353},
 			{IP: netip.MustParseAddr("10.0.0.2"), Port: 5353},
 		}
+		for _, backend := range backends80 {
+			f.checker.On("GetStatus", backend).Return(true, nil).Once()
+		}
+		for _, backend := range backends53 {
+			f.checker.On("GetStatus", backend).Return(true, nil).Once()
+		}
 		wantTCP := testDomainService(domain.ProtoTCP, 80, backends80...)
 		wantUDP := testDomainService(domain.ProtoUDP, 53, backends53...)
 		f.manager.On("UpsertService", wantTCP).Return(nil).Once()
@@ -232,10 +241,12 @@ func TestReconcile(t *testing.T) {
 			"10.0.0.1",
 		))
 
-		wantTCP := testDomainService(domain.ProtoTCP, 80, domain.Backend{
+		backend := domain.Backend{
 			IP:   netip.MustParseAddr("10.0.0.1"),
 			Port: 8080,
-		})
+		}
+		f.checker.On("GetStatus", backend).Return(true, nil).Once()
+		wantTCP := testDomainService(domain.ProtoTCP, 80, backend)
 		emptyUDP := testDomainService(domain.ProtoUDP, 53)
 		f.manager.On("UpsertService", wantTCP).Return(nil).Once()
 		f.manager.On("DeleteService", emptyUDP).Return(nil).Once()
@@ -244,6 +255,88 @@ func TestReconcile(t *testing.T) {
 		err := f.sp.reconcile(t.Context(), testKey)
 
 		require.NoError(t, err)
+	})
+
+	t.Run("filters unhealthy backends", func(t *testing.T) {
+		f := newFixture(t)
+		f.addService(t, newTestService())
+		f.addEndpointSlice(t, newEndpointSlice(
+			[]discoveryv1.EndpointPort{endpointPort("http", corev1.ProtocolTCP, 8080)},
+			"10.0.0.1", "10.0.0.2",
+		))
+		healthy := domain.Backend{IP: netip.MustParseAddr("10.0.0.1"), Port: 8080}
+		unhealthy := domain.Backend{IP: netip.MustParseAddr("10.0.0.2"), Port: 8080}
+		f.checker.On("GetStatus", healthy).Return(true, nil).Once()
+		f.checker.On("GetStatus", unhealthy).Return(false, nil).Once()
+		want := testDomainService(domain.ProtoTCP, 80, healthy)
+		f.manager.On("UpsertService", want).Return(nil).Once()
+		f.announcer.On("Announce", netip.MustParseAddr(testVIP)).Return(nil).Once()
+
+		err := f.sp.reconcile(t.Context(), testKey)
+
+		require.NoError(t, err)
+		require.Equal(t, []domain.Service{want}, f.sp.programmed[testKey])
+	})
+
+	t.Run("skips backends not found by checker", func(t *testing.T) {
+		f := newFixture(t)
+		f.addService(t, newTestService())
+		f.addEndpointSlice(t, newEndpointSlice(
+			[]discoveryv1.EndpointPort{endpointPort("http", corev1.ProtocolTCP, 8080)},
+			"10.0.0.1", "10.0.0.2",
+		))
+		healthy := domain.Backend{IP: netip.MustParseAddr("10.0.0.1"), Port: 8080}
+		missing := domain.Backend{IP: netip.MustParseAddr("10.0.0.2"), Port: 8080}
+		f.checker.On("GetStatus", healthy).Return(true, nil).Once()
+		f.checker.On("GetStatus", missing).Return(false, domain.ErrNotFound).Once()
+		want := testDomainService(domain.ProtoTCP, 80, healthy)
+		f.manager.On("UpsertService", want).Return(nil).Once()
+		f.announcer.On("Announce", netip.MustParseAddr(testVIP)).Return(nil).Once()
+
+		err := f.sp.reconcile(t.Context(), testKey)
+
+		require.NoError(t, err)
+		require.Equal(t, []domain.Service{want}, f.sp.programmed[testKey])
+	})
+
+	t.Run("deletes frontend and withdraws VIP when all backends are unhealthy", func(t *testing.T) {
+		f := newFixture(t)
+		f.addService(t, newTestService())
+		f.addEndpointSlice(t, newEndpointSlice(
+			[]discoveryv1.EndpointPort{endpointPort("http", corev1.ProtocolTCP, 8080)},
+			"10.0.0.1",
+		))
+		backend := domain.Backend{IP: netip.MustParseAddr("10.0.0.1"), Port: 8080}
+		f.checker.On("GetStatus", backend).Return(false, nil).Once()
+		empty := testDomainService(domain.ProtoTCP, 80)
+		f.manager.On("DeleteService", empty).Return(nil).Once()
+		f.announcer.On("Withdraw", netip.MustParseAddr(testVIP)).Return(nil).Once()
+
+		err := f.sp.reconcile(t.Context(), testKey)
+
+		require.NoError(t, err)
+		f.manager.AssertNotCalled(t, "UpsertService", mock.Anything)
+		require.Empty(t, f.sp.programmed[testKey])
+	})
+
+	t.Run("returns error when backend health check fails", func(t *testing.T) {
+		f := newFixture(t)
+		f.addService(t, newTestService())
+		f.addEndpointSlice(t, newEndpointSlice(
+			[]discoveryv1.EndpointPort{endpointPort("http", corev1.ProtocolTCP, 8080)},
+			"10.0.0.1",
+		))
+		backend := domain.Backend{IP: netip.MustParseAddr("10.0.0.1"), Port: 8080}
+		f.checker.On("GetStatus", backend).Return(false, errors.New("probe failed")).Once()
+
+		err := f.sp.reconcile(t.Context(), testKey)
+
+		require.ErrorContains(t, err, "failed to check backend health")
+		require.ErrorContains(t, err, "probe failed")
+		f.manager.AssertNotCalled(t, "UpsertService", mock.Anything)
+		f.manager.AssertNotCalled(t, "DeleteService", mock.Anything)
+		f.announcer.AssertNotCalled(t, "Announce", mock.Anything)
+		f.announcer.AssertNotCalled(t, "Withdraw", mock.Anything)
 	})
 
 	t.Run("skips unsupported protocol and withdraws VIP", func(t *testing.T) {
@@ -263,6 +356,7 @@ func TestReconcile(t *testing.T) {
 		require.NoError(t, err)
 		f.manager.AssertNotCalled(t, "UpsertService", mock.Anything)
 		f.manager.AssertNotCalled(t, "DeleteService", mock.Anything)
+		f.checker.AssertNotCalled(t, "GetStatus", mock.Anything)
 	})
 
 	t.Run("removes stale frontend while keeping current one", func(t *testing.T) {
@@ -272,10 +366,12 @@ func TestReconcile(t *testing.T) {
 			[]discoveryv1.EndpointPort{endpointPort("http", corev1.ProtocolTCP, 8080)},
 			"10.0.0.1",
 		))
-		current := testDomainService(domain.ProtoTCP, 80, domain.Backend{
+		backend := domain.Backend{
 			IP:   netip.MustParseAddr("10.0.0.1"),
 			Port: 8080,
-		})
+		}
+		f.checker.On("GetStatus", backend).Return(true, nil).Once()
+		current := testDomainService(domain.ProtoTCP, 80, backend)
 		stale := testDomainService(domain.ProtoTCP, 8080)
 		f.sp.programmed[testKey] = []domain.Service{stale, current}
 		f.manager.On("UpsertService", current).Return(nil).Once()
@@ -295,6 +391,10 @@ func TestReconcile(t *testing.T) {
 			[]discoveryv1.EndpointPort{endpointPort("http", corev1.ProtocolTCP, 8080)},
 			"10.0.0.1",
 		))
+		f.checker.On("GetStatus", domain.Backend{
+			IP:   netip.MustParseAddr("10.0.0.1"),
+			Port: 8080,
+		}).Return(true, nil).Once()
 		f.manager.On("UpsertService", mock.Anything).Return(errors.New("upsert failed")).Once()
 
 		err := f.sp.reconcile(t.Context(), testKey)
@@ -324,6 +424,10 @@ func TestReconcile(t *testing.T) {
 			[]discoveryv1.EndpointPort{endpointPort("http", corev1.ProtocolTCP, 8080)},
 			"10.0.0.1",
 		))
+		f.checker.On("GetStatus", domain.Backend{
+			IP:   netip.MustParseAddr("10.0.0.1"),
+			Port: 8080,
+		}).Return(true, nil).Once()
 		f.manager.On("UpsertService", mock.Anything).Return(nil).Once()
 		f.announcer.On("Announce", netip.MustParseAddr(testVIP)).Return(errors.New("announce failed")).Once()
 
@@ -352,10 +456,12 @@ func TestReconcile_RetriesFailedStaleDelete(t *testing.T) {
 		"10.0.0.1",
 	))
 
-	current := testDomainService(domain.ProtoTCP, 80, domain.Backend{
+	backend := domain.Backend{
 		IP:   netip.MustParseAddr("10.0.0.1"),
 		Port: 8080,
-	})
+	}
+	f.checker.On("GetStatus", backend).Return(true, nil).Twice()
+	current := testDomainService(domain.ProtoTCP, 80, backend)
 	stale := testDomainService(domain.ProtoTCP, 8080)
 	f.sp.programmed[testKey] = []domain.Service{stale}
 
@@ -382,10 +488,12 @@ func TestReconcile_Idempotent(t *testing.T) {
 		[]discoveryv1.EndpointPort{endpointPort("http", corev1.ProtocolTCP, 8080)},
 		"10.0.0.1",
 	))
-	current := testDomainService(domain.ProtoTCP, 80, domain.Backend{
+	backend := domain.Backend{
 		IP:   netip.MustParseAddr("10.0.0.1"),
 		Port: 8080,
-	})
+	}
+	f.checker.On("GetStatus", backend).Return(true, nil).Twice()
+	current := testDomainService(domain.ProtoTCP, 80, backend)
 	f.manager.On("UpsertService", current).Return(nil).Twice()
 	f.announcer.On("Announce", netip.MustParseAddr(testVIP)).Return(nil).Twice()
 
@@ -455,6 +563,10 @@ func TestRunWorker(t *testing.T) {
 		[]discoveryv1.EndpointPort{endpointPort("http", corev1.ProtocolTCP, 8080)},
 		"10.0.0.1",
 	))
+	f.checker.On("GetStatus", domain.Backend{
+		IP:   netip.MustParseAddr("10.0.0.1"),
+		Port: 8080,
+	}).Return(true, nil).Twice()
 	f.manager.On("UpsertService", mock.Anything).Return(errors.New("upsert failed")).Once()
 	f.manager.On("UpsertService", mock.Anything).Return(nil).Once()
 	announced := make(chan struct{})
