@@ -12,6 +12,11 @@ type BackendChecker struct {
 	mock.Mock
 }
 
+// AddBackend provides a mock function with given fields: _a0
+func (_m *BackendChecker) AddBackend(_a0 domain.Backend) {
+	_m.Called(_a0)
+}
+
 // GetStatus provides a mock function with given fields: _a0
 func (_m *BackendChecker) GetStatus(_a0 domain.Backend) (bool, error) {
 	ret := _m.Called(_a0)
@@ -38,6 +43,11 @@ func (_m *BackendChecker) GetStatus(_a0 domain.Backend) (bool, error) {
 	}
 
 	return r0, r1
+}
+
+// RemoveBackend provides a mock function with given fields: _a0
+func (_m *BackendChecker) RemoveBackend(_a0 domain.Backend) {
+	_m.Called(_a0)
 }
 
 // NewBackendChecker creates a new instance of BackendChecker. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.

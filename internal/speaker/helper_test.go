@@ -34,6 +34,8 @@ func newFixture(t *testing.T) *fixture {
 	manager := mocks.NewDataManager(t)
 	announcer := mocks.NewVIPAnnouncer(t)
 	checker := mocks.NewBackendChecker(t)
+	checker.On("AddBackend", mock.Anything).Maybe()
+	checker.On("RemoveBackend", mock.Anything).Maybe()
 	svcIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
 		cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
 	})
@@ -144,4 +146,15 @@ func assertNoCalls(t *testing.T, f *fixture) {
 	f.announcer.AssertNotCalled(t, "Announce", mock.Anything)
 	f.announcer.AssertNotCalled(t, "Withdraw", mock.Anything)
 	f.checker.AssertNotCalled(t, "GetStatus", mock.Anything)
+}
+
+func backendCalls(m *mocks.BackendChecker, method string) []domain.Backend {
+	var backends []domain.Backend
+	for _, call := range m.Calls {
+		if call.Method != method {
+			continue
+		}
+		backends = append(backends, call.Arguments.Get(0).(domain.Backend))
+	}
+	return backends
 }

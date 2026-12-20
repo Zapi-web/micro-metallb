@@ -36,6 +36,26 @@ func newTestChecker(
 	return c
 }
 
+func startTestListener(t *testing.T) netip.AddrPort {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	return ln.Addr().(*net.TCPAddr).AddrPort()
+}
+
 func TestNew(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -149,11 +169,12 @@ func TestChecker_AddBackend(t *testing.T) {
 	c.AddBackend(backend)
 
 	c.mu.RLock()
-	_, registered := c.backends[backend]
+	refs, registered := c.backends[backend]
 	backendCount := len(c.backends)
 	c.mu.RUnlock()
 
 	require.True(t, registered)
+	require.Equal(t, 2, refs)
 	require.Equal(t, 1, backendCount)
 
 	ok, err := c.GetStatus(backend)
@@ -161,124 +182,241 @@ func TestChecker_AddBackend(t *testing.T) {
 	require.False(t, ok)
 }
 
-func TestChecker_RemoveBackend(t *testing.T) {
-	c := newTestChecker(t, 1, 20*time.Millisecond, nil)
+func TestChecker_FirstProbeIsImmediate(t *testing.T) {
+	var calls atomic.Int64
+	c := newTestChecker(t, 1, 10*time.Second, func(context.Context, domain.Backend) bool {
+		calls.Add(1)
+		return true
+	})
 	backend := newTestBackend()
+
+	c.Run(t.Context())
 	c.AddBackend(backend)
-	c.setStatus(backend, true)
-	c.setStatus(backend, true)
 
-	ok, err := c.GetStatus(backend)
-	require.NoError(t, err)
-	require.True(t, ok)
+	require.Eventually(t, func() bool {
+		return calls.Load() >= 1
+	}, time.Second, 5*time.Millisecond, "first probe should start without waiting for checkInterval")
+}
 
-	c.RemoveBackend(backend)
+func TestChecker_RemoveBackend(t *testing.T) {
+	t.Run("deletes backend and its status", func(t *testing.T) {
+		c := newTestChecker(t, 1, 20*time.Millisecond, nil)
+		backend := newTestBackend()
+		c.AddBackend(backend)
+		c.setStatus(backend, true)
+		c.setStatus(backend, true)
 
-	ok, err = c.GetStatus(backend)
-	require.ErrorIs(t, err, domain.ErrNotFound)
-	require.False(t, ok)
+		ok, err := c.GetStatus(backend)
+		require.NoError(t, err)
+		require.True(t, ok)
 
-	c.setStatus(backend, true)
+		c.RemoveBackend(backend)
 
-	ok, err = c.GetStatus(backend)
-	require.ErrorIs(t, err, domain.ErrNotFound)
-	require.False(t, ok)
+		ok, err = c.GetStatus(backend)
+		require.ErrorIs(t, err, domain.ErrNotFound)
+		require.False(t, ok)
+
+		c.setStatus(backend, true)
+
+		ok, err = c.GetStatus(backend)
+		require.ErrorIs(t, err, domain.ErrNotFound)
+		require.False(t, ok)
+	})
+
+	t.Run("keeps status until last reference is removed", func(t *testing.T) {
+		c := newTestChecker(t, 1, 20*time.Millisecond, nil)
+		backend := newTestBackend()
+		c.AddBackend(backend)
+		c.AddBackend(backend)
+		c.setStatus(backend, true)
+		c.setStatus(backend, true)
+
+		c.RemoveBackend(backend)
+
+		ok, err := c.GetStatus(backend)
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		c.RemoveBackend(backend)
+
+		ok, err = c.GetStatus(backend)
+		require.ErrorIs(t, err, domain.ErrNotFound)
+		require.False(t, ok)
+
+		c.RemoveBackend(backend)
+	})
 }
 
 func TestChecker_GetStatus(t *testing.T) {
-	t.Run("unregistered backend", func(t *testing.T) {
+	tests := []struct {
+		name    string
+		setup   func(*Checker, domain.Backend)
+		wantOK  bool
+		wantErr error
+	}{
+		{
+			name:    "unregistered backend",
+			wantErr: domain.ErrNotFound,
+		},
+		{
+			name: "registered but not probed",
+			setup: func(c *Checker, backend domain.Backend) {
+				c.AddBackend(backend)
+			},
+			wantErr: domain.ErrNotFound,
+		},
+		{
+			name: "probed and unhealthy",
+			setup: func(c *Checker, backend domain.Backend) {
+				c.AddBackend(backend)
+				c.setStatus(backend, false)
+			},
+		},
+		{
+			name: "healthy",
+			setup: func(c *Checker, backend domain.Backend) {
+				c.AddBackend(backend)
+				c.setStatus(backend, true)
+				c.setStatus(backend, true)
+			},
+			wantOK: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newTestChecker(t, 1, 20*time.Millisecond, nil)
+			backend := newTestBackend()
+			if tt.setup != nil {
+				tt.setup(c, backend)
+			}
+
+			ok, err := c.GetStatus(backend)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				require.False(t, ok)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.wantOK, ok)
+		})
+	}
+}
+
+func TestChecker_OnChange(t *testing.T) {
+	t.Run("fires when backend becomes healthy and unhealthy", func(t *testing.T) {
 		c := newTestChecker(t, 1, 20*time.Millisecond, nil)
 		backend := newTestBackend()
 
-		ok, err := c.GetStatus(backend)
+		var events []domain.Backend
+		c.SetOnChange(func(b domain.Backend) {
+			if b == backend {
+				events = append(events, b)
+			}
+		})
 
-		require.ErrorIs(t, err, domain.ErrNotFound)
-		require.False(t, ok)
-	})
-
-	t.Run("registered but not probed", func(t *testing.T) {
-		c := newTestChecker(t, 1, 20*time.Millisecond, nil)
-		backend := newTestBackend()
 		c.AddBackend(backend)
+		c.setStatus(backend, true)
+		c.setStatus(backend, true)
+		require.Len(t, events, 1)
 
-		ok, err := c.GetStatus(backend)
-
-		require.ErrorIs(t, err, domain.ErrNotFound)
-		require.False(t, ok)
-	})
-
-	t.Run("probed and unhealthy", func(t *testing.T) {
-		c := newTestChecker(t, 1, 20*time.Millisecond, nil)
-		backend := newTestBackend()
-		c.AddBackend(backend)
 		c.setStatus(backend, false)
+		c.setStatus(backend, false)
+		c.setStatus(backend, false)
+		require.Len(t, events, 2)
 
-		ok, err := c.GetStatus(backend)
-
-		require.NoError(t, err)
-		require.False(t, ok)
+		c.setStatus(backend, true)
+		c.setStatus(backend, true)
+		require.Len(t, events, 3)
 	})
 
-	t.Run("healthy", func(t *testing.T) {
+	t.Run("does not fire below thresholds or on removal", func(t *testing.T) {
 		c := newTestChecker(t, 1, 20*time.Millisecond, nil)
 		backend := newTestBackend()
+
+		var events []domain.Backend
+		c.SetOnChange(func(b domain.Backend) {
+			if b == backend {
+				events = append(events, b)
+			}
+		})
+
+		c.AddBackend(backend)
+		c.setStatus(backend, true)
+		c.setStatus(backend, true)
+		require.Len(t, events, 1)
+
+		c.setStatus(backend, false)
+		c.setStatus(backend, false)
+		require.Len(t, events, 1)
+
+		c.RemoveBackend(backend)
+		require.Len(t, events, 1)
+	})
+
+	t.Run("passes changed backend key", func(t *testing.T) {
+		c := newTestChecker(t, 1, 20*time.Millisecond, nil)
+		backend := newTestBackend()
+
+		var events []domain.Backend
+		c.SetOnChange(func(b domain.Backend) {
+			events = append(events, b)
+		})
+
 		c.AddBackend(backend)
 		c.setStatus(backend, true)
 		c.setStatus(backend, true)
 
-		ok, err := c.GetStatus(backend)
-
-		require.NoError(t, err)
-		require.True(t, ok)
+		require.Equal(t, []domain.Backend{backend}, events)
 	})
 }
 
 func TestPing(t *testing.T) {
-	t.Run("reachable listener", func(t *testing.T) {
-		addr := startTestListener(t)
-		backend := domain.Backend{IP: addr.Addr(), Port: addr.Port()}
+	tests := []struct {
+		name  string
+		setup func(t *testing.T) (context.Context, domain.Backend)
+		want  bool
+	}{
+		{
+			name: "reachable listener",
+			setup: func(t *testing.T) (context.Context, domain.Backend) {
+				t.Helper()
+				addr := startTestListener(t)
+				return t.Context(), domain.Backend{IP: addr.Addr(), Port: addr.Port()}
+			},
+			want: true,
+		},
+		{
+			name: "closed port",
+			setup: func(t *testing.T) (context.Context, domain.Backend) {
+				t.Helper()
+				ln, err := net.Listen("tcp", "127.0.0.1:0")
+				require.NoError(t, err)
+				addr := ln.Addr().(*net.TCPAddr).AddrPort()
+				require.NoError(t, ln.Close())
+				return t.Context(), domain.Backend{IP: addr.Addr(), Port: addr.Port()}
+			},
+		},
+		{
+			name: "canceled context",
+			setup: func(t *testing.T) (context.Context, domain.Backend) {
+				t.Helper()
+				addr := startTestListener(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				return ctx, domain.Backend{IP: addr.Addr(), Port: addr.Port()}
+			},
+		},
+	}
 
-		require.True(t, ping(t.Context(), backend))
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, backend := tt.setup(t)
 
-	t.Run("closed port", func(t *testing.T) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		addr := ln.Addr().(*net.TCPAddr).AddrPort()
-		require.NoError(t, ln.Close())
-		backend := domain.Backend{IP: addr.Addr(), Port: addr.Port()}
-
-		require.False(t, ping(t.Context(), backend))
-	})
-
-	t.Run("canceled context", func(t *testing.T) {
-		addr := startTestListener(t)
-		backend := domain.Backend{IP: addr.Addr(), Port: addr.Port()}
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-
-		require.False(t, ping(ctx, backend))
-	})
-}
-
-func startTestListener(t *testing.T) netip.AddrPort {
-	t.Helper()
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = ln.Close() })
-
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			_ = conn.Close()
-		}
-	}()
-
-	return ln.Addr().(*net.TCPAddr).AddrPort()
+			require.Equal(t, tt.want, ping(ctx, backend))
+		})
+	}
 }
 
 func TestChecker_setStatus(t *testing.T) {
@@ -383,33 +521,34 @@ func TestChecker_setStatus(t *testing.T) {
 	})
 }
 
-func TestRandomDuration(t *testing.T) {
-	t.Run("non-positive max returns zero", func(t *testing.T) {
-		require.Equal(t, time.Duration(0), randomDuration(0))
-		require.Equal(t, time.Duration(0), randomDuration(-time.Second))
-	})
-
-	t.Run("positive max returns value below max", func(t *testing.T) {
-		const maxVal = time.Second
-
-		for range 1000 {
-			d := randomDuration(maxVal)
-			require.GreaterOrEqual(t, d, time.Duration(0))
-			require.Less(t, d, maxVal)
-		}
-	})
-}
-
 func TestJitteredInterval(t *testing.T) {
-	t.Run("non-positive base returns zero", func(t *testing.T) {
-		require.Equal(t, time.Duration(0), jitteredInterval(0))
-		require.Equal(t, time.Duration(0), jitteredInterval(-time.Second))
-	})
+	tests := []struct {
+		name string
+		base time.Duration
+		want time.Duration
+	}{
+		{
+			name: "zero base returns zero",
+			base: 0,
+			want: 0,
+		},
+		{
+			name: "negative base returns zero",
+			base: -time.Second,
+			want: 0,
+		},
+		{
+			name: "below jitter granularity returns base",
+			base: 5 * time.Nanosecond,
+			want: 5 * time.Nanosecond,
+		},
+	}
 
-	t.Run("below jitter granularity returns base", func(t *testing.T) {
-		const base = 5 * time.Nanosecond
-		require.Equal(t, base, jitteredInterval(base))
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, jitteredInterval(tt.base))
+		})
+	}
 
 	t.Run("within ten percent above base", func(t *testing.T) {
 		const base = time.Second

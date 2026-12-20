@@ -28,8 +28,9 @@ type status struct {
 }
 
 type Checker struct {
-	backends       map[domain.Backend]struct{}
+	backends       map[domain.Backend]int
 	backendsStatus map[domain.Backend]status
+	onChange       func(domain.Backend)
 	workerCount    int
 	checkInterval  time.Duration
 	mu             sync.RWMutex
@@ -62,7 +63,7 @@ func New(workerCount int, checkInterval time.Duration) *Checker {
 	}
 
 	return &Checker{
-		backends:       make(map[domain.Backend]struct{}),
+		backends:       make(map[domain.Backend]int),
 		backendsStatus: make(map[domain.Backend]status),
 		workerCount:    workerCount,
 		checkInterval:  checkInterval,
@@ -100,22 +101,31 @@ func (c *Checker) Stop() {
 
 func (c *Checker) AddBackend(key domain.Backend) {
 	c.mu.Lock()
-	_, exists := c.backends[key]
-	if !exists {
-		c.backends[key] = struct{}{}
-	}
+	c.backends[key]++
+	first := c.backends[key] == 1
 	c.mu.Unlock()
 
-	if !exists {
-		c.queue.AddAfter(key, randomDuration(c.checkInterval))
+	if first {
+		c.queue.AddAfter(key, 0)
 	}
 }
 
 func (c *Checker) RemoveBackend(key domain.Backend) {
 	c.mu.Lock()
-	delete(c.backends, key)
-	delete(c.backendsStatus, key)
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+
+	val, ok := c.backends[key]
+	if !ok {
+		return
+	}
+
+	val--
+	if val == 0 {
+		delete(c.backends, key)
+		delete(c.backendsStatus, key)
+		return
+	}
+	c.backends[key] = val
 }
 
 func (c *Checker) work(ctx context.Context) {
@@ -160,6 +170,12 @@ func (c *Checker) GetStatus(key domain.Backend) (bool, error) {
 	return res.alive, nil
 }
 
+func (c *Checker) SetOnChange(fn func(backend domain.Backend)) {
+	c.mu.Lock()
+	c.onChange = fn
+	c.mu.Unlock()
+}
+
 func (c *Checker) isRegistered(key domain.Backend) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -185,13 +201,13 @@ func ping(ctx context.Context, backend domain.Backend) bool {
 
 func (c *Checker) setStatus(key domain.Backend, alive bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	if _, ok := c.backends[key]; !ok {
+		c.mu.Unlock()
 		return
 	}
 
 	backStatus := c.backendsStatus[key]
+	oldAlive := backStatus.alive
 	if alive {
 		backStatus.fails = 0
 		if backStatus.ok < healthyThreshold {
@@ -210,13 +226,13 @@ func (c *Checker) setStatus(key domain.Backend, alive bool) {
 		}
 	}
 	c.backendsStatus[key] = backStatus
-}
+	changed := oldAlive != backStatus.alive
+	onChange := c.onChange
+	c.mu.Unlock()
 
-func randomDuration(maxVal time.Duration) time.Duration {
-	if maxVal <= 0 {
-		return 0
+	if changed && onChange != nil {
+		onChange(key)
 	}
-	return time.Duration(rand.Int64N(int64(maxVal)))
 }
 
 func jitteredInterval(base time.Duration) time.Duration {

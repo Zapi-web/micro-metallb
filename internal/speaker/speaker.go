@@ -37,6 +37,8 @@ type VIPAnnouncer interface {
 
 //go:generate mockery --name BackendChecker
 type BackendChecker interface {
+	AddBackend(domain.Backend)
+	RemoveBackend(domain.Backend)
 	GetStatus(domain.Backend) (bool, error)
 }
 
@@ -49,6 +51,7 @@ type Speaker struct {
 	endpointLister discoveryListers.EndpointSliceLister
 	queue          workqueue.TypedRateLimitingInterface[string]
 	programmed     map[string][]domain.Service
+	registered     map[string]map[domain.Backend]struct{}
 	programmedMu   sync.Mutex
 	wg             sync.WaitGroup
 	workersCount   int
@@ -71,6 +74,7 @@ func New(clientSet kubernetes.Interface, dataManager DataManager, announcer VIPA
 			),
 		),
 		programmed:   make(map[string][]domain.Service),
+		registered:   make(map[string]map[domain.Backend]struct{}),
 		workersCount: workersCount,
 	}
 }
@@ -172,6 +176,8 @@ func (s *Speaker) reconcile(ctx context.Context, item string) error {
 		return fmt.Errorf("failed to get ready backend ips: %w", err)
 	}
 
+	s.registerBackends(item, backends)
+
 	var services []domain.Service
 	for i, port := range svc.Spec.Ports {
 		proto, ok := utils.ProtocolToNum(port.Protocol)
@@ -251,6 +257,57 @@ func (s *Speaker) reconcile(ctx context.Context, item string) error {
 	return nil
 }
 
+func (s *Speaker) registerBackends(item string, backends [][]domain.Backend) {
+	desired := make(map[domain.Backend]struct{})
+	for _, list := range backends {
+		for _, backend := range list {
+			desired[backend] = struct{}{}
+		}
+	}
+
+	s.programmedMu.Lock()
+	current := s.registered[item]
+	var toAdd, toRemove []domain.Backend
+	for backend := range desired {
+		if _, ok := current[backend]; !ok {
+			toAdd = append(toAdd, backend)
+		}
+	}
+	for backend := range current {
+		if _, ok := desired[backend]; !ok {
+			toRemove = append(toRemove, backend)
+		}
+	}
+	if len(desired) == 0 {
+		delete(s.registered, item)
+	} else {
+		s.registered[item] = desired
+	}
+	s.programmedMu.Unlock()
+
+	for _, backend := range toAdd {
+		s.checker.AddBackend(backend)
+	}
+	for _, backend := range toRemove {
+		s.checker.RemoveBackend(backend)
+	}
+}
+
+func (s *Speaker) OnBackendStatusChanged(backend domain.Backend) {
+	s.programmedMu.Lock()
+	keys := make([]string, 0, 1)
+	for item, backends := range s.registered {
+		if _, ok := backends[backend]; ok {
+			keys = append(keys, item)
+		}
+	}
+	s.programmedMu.Unlock()
+
+	for _, key := range keys {
+		s.queue.Add(key)
+	}
+}
+
 func (s *Speaker) healthyBackends(backends []domain.Backend) ([]domain.Backend, error) {
 	healthy := make([]domain.Backend, 0, len(backends))
 
@@ -299,7 +356,13 @@ func (s *Speaker) cleanup(item string) error {
 	s.programmedMu.Lock()
 	entries := s.programmed[item]
 	delete(s.programmed, item)
+	registered := s.registered[item]
+	delete(s.registered, item)
 	s.programmedMu.Unlock()
+
+	for backend := range registered {
+		s.checker.RemoveBackend(backend)
+	}
 
 	seen := make(map[netip.Addr]struct{}, len(entries))
 	var errs []error

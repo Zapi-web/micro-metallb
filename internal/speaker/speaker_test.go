@@ -3,6 +3,7 @@ package speaker
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 
 	"github.com/zapi-web/micro-metallb/internal/domain"
+	"github.com/zapi-web/micro-metallb/internal/health"
 	"github.com/zapi-web/micro-metallb/internal/speaker/mocks"
 )
 
@@ -503,6 +505,169 @@ func TestReconcile_Idempotent(t *testing.T) {
 	f.manager.AssertNotCalled(t, "DeleteService", mock.Anything)
 }
 
+func TestReconcile_RegistersBackends(t *testing.T) {
+	t.Run("registers union of backends across ports", func(t *testing.T) {
+		f := newFixture(t)
+		f.addService(t, newTestService(func(s *corev1.Service) {
+			s.Spec.Ports = []corev1.ServicePort{
+				{Name: "http", Protocol: corev1.ProtocolTCP, Port: 80, TargetPort: intstr.FromInt32(8080)},
+				{Name: "dns", Protocol: corev1.ProtocolUDP, Port: 53, TargetPort: intstr.FromInt32(5353)},
+			}
+		}))
+		f.addEndpointSlice(t, newEndpointSlice(
+			[]discoveryv1.EndpointPort{
+				endpointPort("http", corev1.ProtocolTCP, 8080),
+				endpointPort("dns", corev1.ProtocolUDP, 5353),
+			},
+			"10.0.0.1", "10.0.0.2",
+		))
+
+		backends := []domain.Backend{
+			{IP: netip.MustParseAddr("10.0.0.1"), Port: 8080},
+			{IP: netip.MustParseAddr("10.0.0.2"), Port: 8080},
+			{IP: netip.MustParseAddr("10.0.0.1"), Port: 5353},
+			{IP: netip.MustParseAddr("10.0.0.2"), Port: 5353},
+		}
+		for _, backend := range backends {
+			f.checker.On("GetStatus", backend).Return(true, nil).Once()
+		}
+		f.manager.On("UpsertService", mock.Anything).Return(nil).Twice()
+		f.announcer.On("Announce", netip.MustParseAddr(testVIP)).Return(nil).Once()
+
+		require.NoError(t, f.sp.reconcile(t.Context(), testKey))
+
+		require.ElementsMatch(t, backends, backendCalls(f.checker, "AddBackend"))
+		require.Empty(t, backendCalls(f.checker, "RemoveBackend"))
+		require.Len(t, f.sp.registered[testKey], len(backends))
+	})
+
+	t.Run("does not re-register unchanged backends", func(t *testing.T) {
+		f := newFixture(t)
+		f.addService(t, newTestService())
+		f.addEndpointSlice(t, newEndpointSlice(
+			[]discoveryv1.EndpointPort{endpointPort("http", corev1.ProtocolTCP, 8080)},
+			"10.0.0.1",
+		))
+		backend := domain.Backend{IP: netip.MustParseAddr("10.0.0.1"), Port: 8080}
+		f.checker.On("GetStatus", backend).Return(true, nil).Twice()
+		f.manager.On("UpsertService", mock.Anything).Return(nil).Twice()
+		f.announcer.On("Announce", netip.MustParseAddr(testVIP)).Return(nil).Twice()
+
+		require.NoError(t, f.sp.reconcile(t.Context(), testKey))
+		require.NoError(t, f.sp.reconcile(t.Context(), testKey))
+
+		require.Equal(t, []domain.Backend{backend}, backendCalls(f.checker, "AddBackend"))
+		require.Empty(t, backendCalls(f.checker, "RemoveBackend"))
+	})
+
+	t.Run("replaces disappeared backend with new one", func(t *testing.T) {
+		f := newFixture(t)
+		f.addService(t, newTestService())
+		f.addEndpointSlice(t, newEndpointSlice(
+			[]discoveryv1.EndpointPort{endpointPort("http", corev1.ProtocolTCP, 8080)},
+			"10.0.0.1",
+		))
+		oldBackend := domain.Backend{IP: netip.MustParseAddr("10.0.0.1"), Port: 8080}
+		newBackend := domain.Backend{IP: netip.MustParseAddr("10.0.0.2"), Port: 8080}
+		f.checker.On("GetStatus", oldBackend).Return(true, nil).Once()
+		f.checker.On("GetStatus", newBackend).Return(true, nil).Once()
+		f.manager.On("UpsertService", mock.Anything).Return(nil).Twice()
+		f.announcer.On("Announce", netip.MustParseAddr(testVIP)).Return(nil).Twice()
+
+		require.NoError(t, f.sp.reconcile(t.Context(), testKey))
+
+		require.NoError(t, f.epIndexer.Update(newEndpointSlice(
+			[]discoveryv1.EndpointPort{endpointPort("http", corev1.ProtocolTCP, 8080)},
+			"10.0.0.2",
+		)))
+		require.NoError(t, f.sp.reconcile(t.Context(), testKey))
+
+		require.ElementsMatch(t, []domain.Backend{oldBackend, newBackend}, backendCalls(f.checker, "AddBackend"))
+		require.Equal(t, []domain.Backend{oldBackend}, backendCalls(f.checker, "RemoveBackend"))
+		require.Contains(t, f.sp.registered[testKey], newBackend)
+		require.NotContains(t, f.sp.registered[testKey], oldBackend)
+	})
+}
+
+func TestSpeaker_OnBackendStatusChanged(t *testing.T) {
+	f := newFixture(t)
+	shared := domain.Backend{IP: netip.MustParseAddr("10.0.0.1"), Port: 8080}
+	other := domain.Backend{IP: netip.MustParseAddr("10.0.0.2"), Port: 8080}
+	unknown := domain.Backend{IP: netip.MustParseAddr("10.0.0.3"), Port: 8080}
+	f.sp.registered["default/a"] = map[domain.Backend]struct{}{shared: {}}
+	f.sp.registered["default/b"] = map[domain.Backend]struct{}{shared: {}}
+	f.sp.registered["default/c"] = map[domain.Backend]struct{}{other: {}}
+
+	f.sp.OnBackendStatusChanged(shared)
+
+	var got []string
+	for f.sp.queue.Len() > 0 {
+		key, shutdown := f.sp.queue.Get()
+		require.False(t, shutdown)
+		got = append(got, key)
+		f.sp.queue.Done(key)
+	}
+	require.ElementsMatch(t, []string{"default/a", "default/b"}, got)
+
+	f.sp.OnBackendStatusChanged(other)
+	require.Equal(t, 1, f.sp.queue.Len())
+	key, shutdown := f.sp.queue.Get()
+	require.False(t, shutdown)
+	require.Equal(t, "default/c", key)
+	f.sp.queue.Done(key)
+
+	f.sp.OnBackendStatusChanged(unknown)
+	require.Zero(t, f.sp.queue.Len())
+}
+
+func TestSpeaker_HealthCheckerIntegration(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+	checker := health.New(1, time.Second)
+	t.Cleanup(checker.Stop)
+
+	f := newFixture(t)
+	f.sp.checker = checker
+	checker.SetOnChange(f.sp.OnBackendStatusChanged)
+	checker.Run(t.Context())
+
+	f.addService(t, newTestService(func(s *corev1.Service) {
+		s.Spec.Ports[0].TargetPort = intstr.FromInt32(int32(port))
+	}))
+	f.addEndpointSlice(t, newEndpointSlice(
+		[]discoveryv1.EndpointPort{endpointPort("http", corev1.ProtocolTCP, int32(port))},
+		"127.0.0.1",
+	))
+
+	empty := testDomainService(domain.ProtoTCP, 80)
+	f.manager.On("DeleteService", empty).Return(nil).Once()
+	f.announcer.On("Withdraw", netip.MustParseAddr(testVIP)).Return(nil).Once()
+	require.NoError(t, f.sp.reconcile(t.Context(), testKey))
+
+	require.Eventually(t, func() bool {
+		return f.sp.queue.Len() > 0
+	}, 3*time.Second, 10*time.Millisecond, "healthy transition should enqueue the service")
+
+	backend := domain.Backend{IP: netip.MustParseAddr("127.0.0.1"), Port: port}
+	want := testDomainService(domain.ProtoTCP, 80, backend)
+	f.manager.On("UpsertService", want).Return(nil).Once()
+	f.announcer.On("Announce", netip.MustParseAddr(testVIP)).Return(nil).Once()
+	require.NoError(t, f.sp.reconcile(t.Context(), testKey))
+	require.Equal(t, []domain.Service{want}, f.sp.programmed[testKey])
+}
+
 func TestCleanup(t *testing.T) {
 	t.Run("does nothing with no programmed entries", func(t *testing.T) {
 		f := newFixture(t)
@@ -531,6 +696,18 @@ func TestCleanup(t *testing.T) {
 
 		require.NoError(t, err)
 		require.NotContains(t, f.sp.programmed, testKey)
+	})
+
+	t.Run("unregisters backends of the service", func(t *testing.T) {
+		f := newFixture(t)
+		backend := domain.Backend{IP: netip.MustParseAddr("10.0.0.1"), Port: 8080}
+		f.sp.registered[testKey] = map[domain.Backend]struct{}{backend: {}}
+
+		err := f.sp.cleanup(testKey)
+
+		require.NoError(t, err)
+		require.Equal(t, []domain.Backend{backend}, backendCalls(f.checker, "RemoveBackend"))
+		require.NotContains(t, f.sp.registered, testKey)
 	})
 
 	t.Run("continues cleanup and joins errors", func(t *testing.T) {
