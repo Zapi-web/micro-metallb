@@ -1,0 +1,19 @@
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
+WORKDIR /app
+
+ARG TARGETOS
+ARG TARGETARCH
+
+COPY go.mod go.sum /app/
+RUN go mod download
+COPY . .
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o speaker ./cmd/speaker/main.go
+
+FROM gcr.io/distroless/static-debian12:latest
+USER 65532:65532
+
+WORKDIR /app
+COPY --from=builder /app/speaker .
+
+CMD [ "/app/speaker" ]
