@@ -5,13 +5,16 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/bits"
 	"net"
 	"net/netip"
 	"sync"
+	"syscall"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/rlimit"
 
 	"github.com/zapi-web/micro-metallb/internal/domain"
 )
@@ -45,7 +48,16 @@ type Resolver interface {
 	DeleteService(domain.Service)
 }
 
-func New(ctx context.Context, iface string, resolver Resolver) (*Manager, error) {
+func New(ctx context.Context, iface string, resolver Resolver, mode string) (*Manager, error) {
+	bpfMode, err := getBPFMode(mode)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := rlimit.RemoveMemlock(); err != nil {
+		return nil, fmt.Errorf("failed to remove mem lock: %w", err)
+	}
+
 	ifi, err := net.InterfaceByName(iface)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get interface %q: %w", iface, err)
@@ -56,17 +68,20 @@ func New(ctx context.Context, iface string, resolver Resolver) (*Manager, error)
 		return nil, fmt.Errorf("failed to load objects in memory: %w", err)
 	}
 
-	tp, err := link.AttachXDP(link.XDPOptions{
+	tp, err := attachXDP(iface, link.XDPOptions{
 		Program:   objs.XdpLb,
 		Interface: ifi.Index,
+		Flags:     bpfMode,
 	})
 
 	if err != nil {
 		if errObjs := objs.Close(); errObjs != nil {
 			err = errors.Join(err, errObjs)
 		}
-		return nil, fmt.Errorf("failed to attach XDP: %w", err)
+		return nil, err
 	}
+	slog.Info("attached XDP", "iface", iface, "mode", mode)
+
 	m := &Manager{
 		objs:     objs,
 		link:     tp,
@@ -183,6 +198,28 @@ func (m *Manager) Close() error {
 	return err
 }
 
+func attachXDP(iface string, opts link.XDPOptions) (link.Link, error) {
+	tp, err := link.AttachXDP(opts)
+	if err == nil {
+		return tp, nil
+	}
+	if opts.Flags == link.XDPGenericMode || !isUnsupportedAttachErr(err) {
+		return nil, fmt.Errorf("failed to attach XDP: %w", err)
+	}
+	slog.Warn("native XDP attach unsupported, falling back to generic",
+		"iface", iface, "err", err)
+	opts.Flags = link.XDPGenericMode
+	tp, err = link.AttachXDP(opts)
+	if err != nil {
+		return nil, fmt.Errorf("failed to attach XDP: %w", err)
+	}
+	return tp, nil
+}
+
+func isUnsupportedAttachErr(err error) bool {
+	return errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EINVAL)
+}
+
 func bpfHtons(v uint16) uint16 {
 	return bits.ReverseBytes16(v)
 }
@@ -190,4 +227,15 @@ func bpfHtons(v uint16) uint16 {
 func ip4ToKey(a netip.Addr) uint32 {
 	b := a.As4()
 	return binary.LittleEndian.Uint32(b[:])
+}
+
+func getBPFMode(mode string) (link.XDPAttachFlags, error) {
+	switch mode {
+	case "native":
+		return link.XDPDriverMode, nil
+	case "generic":
+		return link.XDPGenericMode, nil
+	default:
+		return 0, fmt.Errorf("unknown bpf attach mode %q", mode)
+	}
 }
