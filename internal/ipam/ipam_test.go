@@ -76,9 +76,9 @@ func TestAllocate(t *testing.T) {
 			allocated[ip] = struct{}{}
 		}
 
-		nilIp, err := testAllocator.Allocate(keys[4])
+		nilIP, err := testAllocator.Allocate(keys[4])
 		require.Error(t, err)
-		require.Empty(t, nilIp)
+		require.Empty(t, nilIP)
 	})
 
 	t.Run("idempotent for existing key", func(t *testing.T) {
@@ -237,7 +237,7 @@ func TestReserve(t *testing.T) {
 				if ip, err := netip.ParseAddr(tt.ipStr); err == nil {
 					assert.Empty(t, testAllocator.ipToKey[ip])
 				}
-				assert.Empty(t, testAllocator.keyToIp[tt.key])
+				assert.Empty(t, testAllocator.keyToIP[tt.key])
 				return
 			}
 
@@ -245,7 +245,7 @@ func TestReserve(t *testing.T) {
 			ip, err := netip.ParseAddr(tt.ipStr)
 			require.NoError(t, err)
 			assert.Equal(t, tt.key, testAllocator.ipToKey[ip])
-			assert.Equal(t, ip, testAllocator.keyToIp[tt.key])
+			assert.Equal(t, ip, testAllocator.keyToIP[tt.key])
 		})
 	}
 
@@ -261,8 +261,8 @@ func TestReserve(t *testing.T) {
 		err = testAllocator.Reserve("key2", ipStr)
 		require.Error(t, err)
 		assert.Equal(t, "key1", testAllocator.ipToKey[ip])
-		assert.Equal(t, ip, testAllocator.keyToIp["key1"])
-		assert.Empty(t, testAllocator.keyToIp["key2"])
+		assert.Equal(t, ip, testAllocator.keyToIP["key1"])
+		assert.Empty(t, testAllocator.keyToIP["key2"])
 	})
 
 	t.Run("idempotent test", func(t *testing.T) {
@@ -275,7 +275,7 @@ func TestReserve(t *testing.T) {
 		require.NoError(t, testAllocator.Reserve("key1", ipStr))
 		require.NoError(t, testAllocator.Reserve("key1", ipStr))
 		assert.Equal(t, "key1", testAllocator.ipToKey[ip])
-		assert.Equal(t, ip, testAllocator.keyToIp["key1"])
+		assert.Equal(t, ip, testAllocator.keyToIP["key1"])
 	})
 
 	t.Run("advances next pointer when reserving current next offset", func(t *testing.T) {

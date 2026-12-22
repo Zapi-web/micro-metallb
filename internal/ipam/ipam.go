@@ -14,7 +14,7 @@ type Allocator struct {
 	base    netip.Addr
 	next    uint64
 	size    uint64
-	keyToIp map[string]netip.Addr
+	keyToIP map[string]netip.Addr
 	ipToKey map[netip.Addr]string
 }
 
@@ -36,7 +36,7 @@ func New(prefix netip.Prefix) (*Allocator, error) {
 		prefix:  prefix,
 		base:    prefix.Addr(),
 		size:    1 << shift,
-		keyToIp: make(map[string]netip.Addr),
+		keyToIP: make(map[string]netip.Addr),
 		ipToKey: make(map[netip.Addr]string),
 	}, nil
 }
@@ -45,7 +45,7 @@ func (a *Allocator) Allocate(key string) (netip.Addr, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if ip, ok := a.keyToIp[key]; ok {
+	if ip, ok := a.keyToIP[key]; ok {
 		return ip, nil
 	}
 
@@ -57,7 +57,7 @@ func (a *Allocator) Allocate(key string) (netip.Addr, error) {
 			continue
 		}
 
-		a.keyToIp[key] = ip
+		a.keyToIP[key] = ip
 		a.ipToKey[ip] = key
 		a.next = (off + 1) % a.size
 		return ip, nil
@@ -70,12 +70,12 @@ func (a *Allocator) Release(key string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	ip, ok := a.keyToIp[key]
+	ip, ok := a.keyToIP[key]
 	if !ok {
 		return
 	}
 
-	delete(a.keyToIp, key)
+	delete(a.keyToIP, key)
 	delete(a.ipToKey, ip)
 
 	if off, ok := a.addrToOffset(ip); ok && off < a.next {
@@ -101,7 +101,7 @@ func (a *Allocator) Reserve(key, ipStr string) error {
 	}
 
 	a.ipToKey[ip] = key
-	a.keyToIp[key] = ip
+	a.keyToIP[key] = ip
 
 	if off, ok := a.addrToOffset(ip); ok && off == a.next {
 		a.next = (a.next + 1) % a.size
