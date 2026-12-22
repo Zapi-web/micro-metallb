@@ -49,7 +49,7 @@ func (a *Allocator) Allocate(key string) (netip.Addr, error) {
 		return ip, nil
 	}
 
-	for i := uint64(0); i < a.size; i++ {
+	for i := range a.size {
 		off := (a.next + i) % a.size
 		ip := a.offsetToAddr(off)
 

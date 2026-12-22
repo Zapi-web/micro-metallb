@@ -20,7 +20,9 @@ func TestIsOurLoadBalancer(t *testing.T) {
 	}{
 		{
 			name: "LoadBalancer with matching class",
-			svc:  &corev1.Service{Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, LoadBalancerClass: class(LBClass)}},
+			svc: &corev1.Service{
+				Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, LoadBalancerClass: class(LBClass)},
+			},
 			want: true,
 		},
 		{
@@ -30,22 +32,33 @@ func TestIsOurLoadBalancer(t *testing.T) {
 		},
 		{
 			name: "LoadBalancer with another class",
-			svc:  &corev1.Service{Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, LoadBalancerClass: class("metallb.io/metallb")}},
+			svc: &corev1.Service{
+				Spec: corev1.ServiceSpec{
+					Type:              corev1.ServiceTypeLoadBalancer,
+					LoadBalancerClass: class("metallb.io/metallb"),
+				},
+			},
 			want: false,
 		},
 		{
 			name: "LoadBalancer with empty class",
-			svc:  &corev1.Service{Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, LoadBalancerClass: class("")}},
+			svc: &corev1.Service{
+				Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, LoadBalancerClass: class("")},
+			},
 			want: false,
 		},
 		{
 			name: "ClusterIP with matching class",
-			svc:  &corev1.Service{Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, LoadBalancerClass: class(LBClass)}},
+			svc: &corev1.Service{
+				Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, LoadBalancerClass: class(LBClass)},
+			},
 			want: false,
 		},
 		{
 			name: "NodePort with matching class",
-			svc:  &corev1.Service{Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeNodePort, LoadBalancerClass: class(LBClass)}},
+			svc: &corev1.Service{
+				Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeNodePort, LoadBalancerClass: class(LBClass)},
+			},
 			want: false,
 		},
 	}

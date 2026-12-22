@@ -173,9 +173,21 @@ func TestUpsertService(t *testing.T) {
 		r.UpsertService(udp)
 		r.UpsertService(otherPort)
 
-		assert.Equal(t, []netip.Addr{mustAddr(t, "10.0.0.1")}, r.services[serviceKey{vip: mustAddr(t, "192.168.1.10"), protocol: domain.ProtoTCP, port: 80}])
-		assert.Equal(t, []netip.Addr{mustAddr(t, "10.0.0.2")}, r.services[serviceKey{vip: mustAddr(t, "192.168.1.10"), protocol: domain.ProtoUDP, port: 80}])
-		assert.Equal(t, []netip.Addr{mustAddr(t, "10.0.0.3")}, r.services[serviceKey{vip: mustAddr(t, "192.168.1.10"), protocol: domain.ProtoTCP, port: 443}])
+		assert.Equal(
+			t,
+			[]netip.Addr{mustAddr(t, "10.0.0.1")},
+			r.services[serviceKey{vip: mustAddr(t, "192.168.1.10"), protocol: domain.ProtoTCP, port: 80}],
+		)
+		assert.Equal(
+			t,
+			[]netip.Addr{mustAddr(t, "10.0.0.2")},
+			r.services[serviceKey{vip: mustAddr(t, "192.168.1.10"), protocol: domain.ProtoUDP, port: 80}],
+		)
+		assert.Equal(
+			t,
+			[]netip.Addr{mustAddr(t, "10.0.0.3")},
+			r.services[serviceKey{vip: mustAddr(t, "192.168.1.10"), protocol: domain.ProtoTCP, port: 443}],
+		)
 	})
 }
 
@@ -212,7 +224,7 @@ func TestDeleteService(t *testing.T) {
 		require.NotPanics(t, func() {
 			r.DeleteService(svc)
 		})
-		assert.Len(t, r.services, 0)
+		assert.Empty(t, r.services)
 	})
 
 	t.Run("deleting one key leaves others intact", func(t *testing.T) {

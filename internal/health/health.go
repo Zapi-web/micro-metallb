@@ -193,7 +193,7 @@ func ping(ctx context.Context, backend domain.Backend) bool {
 		return false
 	}
 	if err = conn.Close(); err != nil {
-		slog.Error("failed to close connection after ping", "addr", addr, "err", err)
+		slog.ErrorContext(ctx, "failed to close connection after ping", "addr", addr, "err", err)
 	}
 
 	return true

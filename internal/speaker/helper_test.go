@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	discoveryListers "k8s.io/client-go/listers/discovery/v1"
@@ -70,10 +69,8 @@ func (f *fixture) addEndpointSlice(t *testing.T, slice *discoveryv1.EndpointSlic
 func newTestService(mutators ...func(*corev1.Service)) *corev1.Service {
 	class := utils.LBClass
 	svc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: testNamespace,
-			Name:      testServiceName,
-		},
+		Namespace: testNamespace,
+		Name:      testServiceName,
 		Spec: corev1.ServiceSpec{
 			Type:              corev1.ServiceTypeLoadBalancer,
 			LoadBalancerClass: &class,
@@ -103,12 +100,10 @@ func newEndpointSlice(ports []discoveryv1.EndpointPort, addresses ...string) *di
 	terminating := false
 
 	return &discoveryv1.EndpointSlice{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: testNamespace,
-			Name:      testServiceName + "-abc",
-			Labels: map[string]string{
-				discoveryv1.LabelServiceName: testServiceName,
-			},
+		Namespace: testNamespace,
+		Name:      testServiceName + "-abc",
+		Labels: map[string]string{
+			discoveryv1.LabelServiceName: testServiceName,
 		},
 		AddressType: discoveryv1.AddressTypeIPv4,
 		Ports:       ports,

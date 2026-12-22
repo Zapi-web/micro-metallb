@@ -80,7 +80,7 @@ func New(ctx context.Context, iface string, resolver Resolver, mode string) (*Ma
 		}
 		return nil, err
 	}
-	slog.Info("attached XDP", "iface", iface, "mode", mode)
+	slog.InfoContext(ctx, "attached XDP", "iface", iface, "mode", mode)
 
 	m := &Manager{
 		objs:     objs,

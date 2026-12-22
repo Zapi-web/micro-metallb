@@ -138,9 +138,9 @@ func (s *gobgpSpeaker) watchPeerState(ctx context.Context, onUp func()) error {
 			}
 			peer := ev.Peer.Conf.NeighborAddress.String()
 			state := ev.Peer.State.SessionState.String()
-			slog.Debug("peer state changed", "peer", peer, "state", state)
+			slog.DebugContext(ctx, "peer state changed", "peer", peer, "state", state)
 			if ev.Peer.State.SessionState == bgp.BGP_FSM_ESTABLISHED {
-				slog.Info("peer session established", "peer", peer)
+				slog.InfoContext(ctx, "peer session established", "peer", peer)
 				onUp()
 			}
 		},

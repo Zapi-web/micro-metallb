@@ -33,6 +33,8 @@ func ProtocolToNum(p corev1.Protocol) (uint8, bool) {
 		return domain.ProtoTCP, true
 	case corev1.ProtocolUDP:
 		return domain.ProtoUDP, true
+	case corev1.ProtocolSCTP:
+		return 0, false
 	default:
 		return 0, false
 	}

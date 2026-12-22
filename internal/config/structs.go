@@ -13,24 +13,24 @@ type AppConfig struct {
 }
 
 type SpeakerConfig struct {
-	LogLevel                 string        `env:"LOG_LEVEL" env-default:"info"`
-	LbIface                  string        `env:"LB_IFACE" env-required:"true"`
-	SnatIP                   string        `env:"SNAT_IP" env-required:"true"`
-	PortMin                  uint16        `env:"PORT_MIN" env-default:"1024"`
-	PortMax                  uint16        `env:"PORT_MAX" env-default:"65535"`
-	WorkerCount              int           `env:"SPEAKER_WORKER_COUNT" env-default:"1"`
-	PingInterval             time.Duration `env:"PING_INTERVAL" env-default:"15s"`
-	AnnouncerMode            string        `env:"ANNOUNCER_MODE" env-default:"bgp"`
+	LogLevel                 string        `env:"LOG_LEVEL"                  env-default:"info"`
+	LbIface                  string        `env:"LB_IFACE"                                        env-required:"true"`
+	SnatIP                   string        `env:"SNAT_IP"                                         env-required:"true"`
+	PortMin                  uint16        `env:"PORT_MIN"                   env-default:"1024"`
+	PortMax                  uint16        `env:"PORT_MAX"                   env-default:"65535"`
+	WorkerCount              int           `env:"SPEAKER_WORKER_COUNT"       env-default:"1"`
+	PingInterval             time.Duration `env:"PING_INTERVAL"              env-default:"15s"`
+	AnnouncerMode            string        `env:"ANNOUNCER_MODE"             env-default:"bgp"`
 	BGPLocalASN              uint32        `env:"BGP_LOCAL_ASN"`
 	BGPRouterID              string        `env:"BGP_ROUTER_ID"`
-	BGPListenPort            int           `env:"BGP_LISTEN_PORT" env-default:"179"`
+	BGPListenPort            int           `env:"BGP_LISTEN_PORT"            env-default:"179"`
 	BGPPeers                 []string      `env:"BGP_PEERS"`
 	BGPPeerASN               uint32        `env:"BGP_PEER_ASN"`
 	BGPNextHop               string        `env:"BGP_NEXT_HOP"`
 	AnnouncerShutdownTimeout time.Duration `env:"ANNOUNCER_SHUTDOWN_TIMEOUT" env-default:"3s"`
-	CheckerWorkerCount       int           `env:"CHECKER_WORKER_COUNT" env-default:"3"`
-	CheckerCheckInterval     time.Duration `env:"CHECKER_CHECK_INTERVAL" env-default:"3s"`
-	BPFMode                  string        `env:"BPF_MODE" env-default:"native"`
+	CheckerWorkerCount       int           `env:"CHECKER_WORKER_COUNT"       env-default:"3"`
+	CheckerCheckInterval     time.Duration `env:"CHECKER_CHECK_INTERVAL"     env-default:"3s"`
+	BPFMode                  string        `env:"BPF_MODE"                   env-default:"native"`
 }
 
 func (c *SpeakerConfig) check() error {
@@ -87,14 +87,14 @@ func parseIPv4(name, raw string) (netip.Addr, error) {
 }
 
 type ControllerConfig struct {
-	LogLevel         string `env:"LOG_LEVEL" env-default:"info"`
-	IpamPrefixString string `env:"IPAM_PREFIX" env-default:"192.168.200.0/24"`
+	LogLevel         string `env:"LOG_LEVEL"               env-default:"info"`
+	IpamPrefixString string `env:"IPAM_PREFIX"             env-default:"192.168.200.0/24"`
 	WorkerCount      int    `env:"CONTROLLER_WORKER_COUNT" env-default:"1"`
 }
 
 type ServerConfig struct {
-	Port            string        `env:"PORT" env-default:"8080"`
-	ReadTimeout     time.Duration `env:"HTTP_READ_TIMEOUT" env-default:"5s"`
-	WriteTimeout    time.Duration `env:"HTTP_WRITE_TIMEOUT" env-default:"10s"`
+	Port            string        `env:"PORT"                    env-default:"8080"`
+	ReadTimeout     time.Duration `env:"HTTP_READ_TIMEOUT"       env-default:"5s"`
+	WriteTimeout    time.Duration `env:"HTTP_WRITE_TIMEOUT"      env-default:"10s"`
 	ShutdownTimeout time.Duration `env:"SERVER_SHUTDOWN_TIMEOUT" env-default:"2s"`
 }

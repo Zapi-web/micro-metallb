@@ -84,7 +84,7 @@ func (m *MicroLB) Start(ctx context.Context) error {
 		return err
 	}
 
-	for i := 0; i < m.workersCount; i++ {
+	for range m.workersCount {
 		m.wg.Go(func() {
 			m.runWorker(ctx)
 		})
@@ -144,7 +144,7 @@ func (m *MicroLB) runWorker(ctx context.Context) {
 		err := recServ(item)
 
 		if err != nil {
-			slog.Error("failed to reconcile service", "key", item, "err", err)
+			slog.ErrorContext(ctx, "failed to reconcile service", "key", item, "err", err)
 			m.queue.AddRateLimited(item)
 		} else {
 			m.queue.Forget(item)
@@ -155,7 +155,7 @@ func (m *MicroLB) runWorker(ctx context.Context) {
 func (m *MicroLB) reconcileService(ctx context.Context, item string) error {
 	ns, name, err := cache.SplitMetaNamespaceKey(item)
 	if err != nil {
-		return nil
+		return nil //nolint:nilerr // malformed queue key: drop it instead of retrying forever
 	}
 
 	svc, err := m.svcLister.Services(ns).Get(name)

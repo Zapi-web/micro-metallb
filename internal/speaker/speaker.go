@@ -57,7 +57,13 @@ type Speaker struct {
 	workersCount   int
 }
 
-func New(clientSet kubernetes.Interface, dataManager DataManager, announcer VIPAnnouncer, checker BackendChecker, workersCount int) *Speaker {
+func New(
+	clientSet kubernetes.Interface,
+	dataManager DataManager,
+	announcer VIPAnnouncer,
+	checker BackendChecker,
+	workersCount int,
+) *Speaker {
 	if workersCount <= 0 {
 		workersCount = workers
 	}
@@ -117,7 +123,7 @@ func (s *Speaker) Start(ctx context.Context) error {
 	}
 
 	workerCtx := context.WithoutCancel(ctx)
-	for i := 0; i < s.workersCount; i++ {
+	for range s.workersCount {
 		s.wg.Go(func() {
 			s.runWorker(workerCtx)
 		})
@@ -148,7 +154,7 @@ func (s *Speaker) reconcile(ctx context.Context, item string) error {
 
 	ns, name, err := cache.SplitMetaNamespaceKey(item)
 	if err != nil {
-		return nil
+		return nil //nolint:nilerr // malformed queue key: drop it instead of retrying forever
 	}
 
 	svc, err := s.svcLister.Services(ns).Get(name)
@@ -167,7 +173,7 @@ func (s *Speaker) reconcile(ctx context.Context, item string) error {
 
 	var vip netip.Addr
 	if len(svc.Status.LoadBalancer.Ingress) == 0 {
-		slog.Debug("service has no VIP yet, waiting for controller", "key", item)
+		slog.DebugContext(ctx, "service has no VIP yet, waiting for controller", "key", item)
 		return nil
 	}
 
@@ -191,6 +197,9 @@ func (s *Speaker) reconcile(ctx context.Context, item string) error {
 		proto, ok := utils.ProtocolToNum(port.Protocol)
 		if !ok || i >= len(backends) {
 			continue
+		}
+		if port.Port < 1 || port.Port > 65535 {
+			return fmt.Errorf("invalid service port %d", port.Port)
 		}
 
 		backs, err := s.healthyBackends(backends[i])
@@ -235,7 +244,7 @@ func (s *Speaker) reconcile(ctx context.Context, item string) error {
 			continue
 		}
 		if err := s.manager.DeleteService(prev); err != nil {
-			slog.Warn("failed to delete stale frontend, will retry", "key", item, "err", err)
+			slog.WarnContext(ctx, "failed to delete stale frontend, will retry", "key", item, "err", err)
 			failed = append(failed, prev)
 		}
 	}
@@ -366,7 +375,7 @@ func (s *Speaker) runWorker(ctx context.Context) {
 				s.queue.Forget(item)
 				continue
 			}
-			slog.Error("failed to reconcile service", "key", item, "err", err)
+			slog.ErrorContext(ctx, "failed to reconcile service", "key", item, "err", err)
 			s.queue.AddRateLimited(item)
 		} else {
 			s.queue.Forget(item)

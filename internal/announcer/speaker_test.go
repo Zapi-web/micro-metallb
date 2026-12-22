@@ -41,11 +41,14 @@ func hasPath(t *testing.T, sp *gobgpSpeaker, prefix netip.Prefix) bool {
 	t.Helper()
 
 	ok := false
-	err := sp.server.ListPath(apiutil.ListPathRequest{TableType: api.TableType_TABLE_TYPE_GLOBAL, Family: bgp.RF_IPv4_UC}, func(p bgp.NLRI, _ []*apiutil.Path) {
-		if p.String() == prefix.String() {
-			ok = true
-		}
-	})
+	err := sp.server.ListPath(
+		apiutil.ListPathRequest{TableType: api.TableType_TABLE_TYPE_GLOBAL, Family: bgp.RF_IPv4_UC},
+		func(p bgp.NLRI, _ []*apiutil.Path) {
+			if p.String() == prefix.String() {
+				ok = true
+			}
+		},
+	)
 	require.NoError(t, err, "listPath")
 	return ok
 }

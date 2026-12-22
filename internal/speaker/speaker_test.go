@@ -58,7 +58,13 @@ func TestNew(t *testing.T) {
 
 func TestStart(t *testing.T) {
 	t.Run("returns cache sync error when context is already canceled", func(t *testing.T) {
-		sp := New(fake.NewSimpleClientset(), mocks.NewDataManager(t), mocks.NewVIPAnnouncer(t), mocks.NewBackendChecker(t), 1)
+		sp := New(
+			fake.NewSimpleClientset(),
+			mocks.NewDataManager(t),
+			mocks.NewVIPAnnouncer(t),
+			mocks.NewBackendChecker(t),
+			1,
+		)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
