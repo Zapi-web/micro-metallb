@@ -2,8 +2,9 @@ package health
 
 import (
 	"context"
+	"crypto/rand"
 	"log/slog"
-	"math/rand/v2"
+	"math/big"
 	"net"
 	"net/netip"
 	"sync"
@@ -243,5 +244,10 @@ func jitteredInterval(base time.Duration) time.Duration {
 	if maxJitter <= 0 {
 		return base
 	}
-	return base + time.Duration(rand.Int64N(int64(maxJitter)+1))
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(maxJitter)+1))
+	if err != nil {
+		return base
+	}
+
+	return base + time.Duration(n.Int64())
 }

@@ -109,7 +109,7 @@ func (m *Manager) UpsertService(s domain.Service) error {
 		Proto: s.Protocol,
 	}
 
-	val := xdpLbLbService{Count: uint32(len(s.Backends))}
+	val := xdpLbLbService{Count: uint32(len(s.Backends))} //nolint:gosec // len is bounded by maxBackends above
 	for i, b := range s.Backends {
 		if !b.IP.Is4() {
 			return fmt.Errorf("backend %d: IP must be v4, got %s", i, b.IP.String())

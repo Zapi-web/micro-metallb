@@ -41,6 +41,7 @@ linters:
     - fatcontext
     - usetesting
     - gocritic
+    - gosec
     - nilerr
     - noctx
     - unconvert
@@ -79,9 +80,9 @@ linters:
   exclusions:
     rules:
       - path: '_test\.go'
-        linters: [noctx]
+        linters: [gosec, noctx]
       - path: '^test/'
-        linters: [noctx]
+        linters: [gosec, noctx]
 
 output:
   sort-order:
