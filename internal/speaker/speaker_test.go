@@ -672,7 +672,7 @@ func TestCleanup(t *testing.T) {
 	t.Run("does nothing with no programmed entries", func(t *testing.T) {
 		f := newFixture(t)
 
-		err := f.sp.cleanup(testKey)
+		err := f.sp.cleanup(t.Context(), testKey)
 
 		require.NoError(t, err)
 		assertNoCalls(t, f)
@@ -692,7 +692,7 @@ func TestCleanup(t *testing.T) {
 		f.announcer.On("Withdraw", netip.MustParseAddr(testVIP)).Return(nil).Once()
 		f.announcer.On("Withdraw", netip.MustParseAddr("192.0.2.20")).Return(nil).Once()
 
-		err := f.sp.cleanup(testKey)
+		err := f.sp.cleanup(t.Context(), testKey)
 
 		require.NoError(t, err)
 		require.NotContains(t, f.sp.programmed, testKey)
@@ -703,7 +703,7 @@ func TestCleanup(t *testing.T) {
 		backend := domain.Backend{IP: netip.MustParseAddr("10.0.0.1"), Port: 8080}
 		f.sp.registered[testKey] = map[domain.Backend]struct{}{backend: {}}
 
-		err := f.sp.cleanup(testKey)
+		err := f.sp.cleanup(t.Context(), testKey)
 
 		require.NoError(t, err)
 		require.Equal(t, []domain.Backend{backend}, backendCalls(f.checker, "RemoveBackend"))
@@ -722,7 +722,7 @@ func TestCleanup(t *testing.T) {
 		f.announcer.On("Withdraw", netip.MustParseAddr(testVIP)).Return(nil).Once()
 		f.announcer.On("Withdraw", netip.MustParseAddr("192.0.2.20")).Return(errors.New("withdraw failed")).Once()
 
-		err := f.sp.cleanup(testKey)
+		err := f.sp.cleanup(t.Context(), testKey)
 
 		require.ErrorContains(t, err, "delete failed")
 		require.ErrorContains(t, err, "withdraw failed")

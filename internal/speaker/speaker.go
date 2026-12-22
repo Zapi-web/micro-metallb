@@ -116,9 +116,10 @@ func (s *Speaker) Start(ctx context.Context) error {
 		return fmt.Errorf("failed to sync informer cache")
 	}
 
+	workerCtx := context.WithoutCancel(ctx)
 	for i := 0; i < s.workersCount; i++ {
 		s.wg.Go(func() {
-			s.runWorker(ctx)
+			s.runWorker(workerCtx)
 		})
 	}
 
@@ -141,6 +142,10 @@ func (s *Speaker) enqueueEndpointSlice(obj any) {
 }
 
 func (s *Speaker) reconcile(ctx context.Context, item string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	ns, name, err := cache.SplitMetaNamespaceKey(item)
 	if err != nil {
 		return nil
@@ -148,13 +153,13 @@ func (s *Speaker) reconcile(ctx context.Context, item string) error {
 
 	svc, err := s.svcLister.Services(ns).Get(name)
 	if apierrors.IsNotFound(err) {
-		return s.cleanup(item)
+		return s.cleanup(ctx, item)
 	}
 	if err != nil {
 		return err
 	}
 	if !utils.IsOurLoadBalancer(svc) {
-		return s.cleanup(item)
+		return s.cleanup(ctx, item)
 	}
 	if !svc.DeletionTimestamp.IsZero() {
 		return nil
@@ -180,6 +185,9 @@ func (s *Speaker) reconcile(ctx context.Context, item string) error {
 
 	var services []domain.Service
 	for i, port := range svc.Spec.Ports {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		proto, ok := utils.ProtocolToNum(port.Protocol)
 		if !ok || i >= len(backends) {
 			continue
@@ -220,6 +228,9 @@ func (s *Speaker) reconcile(ctx context.Context, item string) error {
 
 	var failed []domain.Service
 	for _, prev := range old {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if utils.ContainsService(services, prev) {
 			continue
 		}
@@ -244,6 +255,9 @@ func (s *Speaker) reconcile(ctx context.Context, item string) error {
 		return fmt.Errorf("failed to delete %d stale frontend(s)", len(failed))
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(services) > 0 {
 		if err := s.announcer.Announce(vip); err != nil {
 			return err
@@ -341,9 +355,17 @@ func (s *Speaker) runWorker(ctx context.Context) {
 		if shutdown {
 			return
 		}
+		if err := ctx.Err(); err != nil {
+			s.queue.Done(item)
+			return
+		}
 
 		err := reconcile(item)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				s.queue.Forget(item)
+				continue
+			}
 			slog.Error("failed to reconcile service", "key", item, "err", err)
 			s.queue.AddRateLimited(item)
 		} else {
@@ -352,7 +374,11 @@ func (s *Speaker) runWorker(ctx context.Context) {
 	}
 }
 
-func (s *Speaker) cleanup(item string) error {
+func (s *Speaker) cleanup(ctx context.Context, item string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.programmedMu.Lock()
 	entries := s.programmed[item]
 	delete(s.programmed, item)
@@ -361,12 +387,18 @@ func (s *Speaker) cleanup(item string) error {
 	s.programmedMu.Unlock()
 
 	for backend := range registered {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		s.checker.RemoveBackend(backend)
 	}
 
 	seen := make(map[netip.Addr]struct{}, len(entries))
 	var errs []error
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
 		if err := s.manager.DeleteService(e); err != nil {
 			errs = append(errs, err)
 		}
