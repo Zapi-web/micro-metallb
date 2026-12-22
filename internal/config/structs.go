@@ -18,6 +18,7 @@ type SpeakerConfig struct {
 	SnatIP                   string        `env:"SNAT_IP" env-required:"true"`
 	PortMin                  uint16        `env:"PORT_MIN" env-default:"1024"`
 	PortMax                  uint16        `env:"PORT_MAX" env-default:"65535"`
+	WorkerCount              int           `env:"SPEAKER_WORKER_COUNT" env-default:"1"`
 	PingInterval             time.Duration `env:"PING_INTERVAL" env-default:"15s"`
 	AnnouncerMode            string        `env:"ANNOUNCER_MODE" env-default:"bgp"`
 	BGPLocalASN              uint32        `env:"BGP_LOCAL_ASN"`
