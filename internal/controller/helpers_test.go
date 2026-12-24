@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -41,10 +42,11 @@ func withDeletionTimestamp() func(*corev1.Service) {
 }
 
 type fixture struct {
-	ctrl   *MicroLB
-	client *fake.Clientset
-	ipam   *mocks.IPAM
-	svcIdx cache.Indexer
+	ctrl    *MicroLB
+	client  *fake.Clientset
+	ipam    *mocks.IPAM
+	metrics *mocks.Metrics
+	svcIdx  cache.Indexer
 }
 
 func newFixture(t *testing.T, svc *corev1.Service) *fixture {
@@ -63,9 +65,15 @@ func newFixture(t *testing.T, svc *corev1.Service) *fixture {
 
 	client := fake.NewClientset(objs...)
 	ipam := mocks.NewIPAM(t)
+	ipam.On("Len").Return(0).Maybe()
+	metrics := mocks.NewMetrics(t)
+	metrics.On("ObserveReconcile", mock.Anything, mock.Anything).Maybe()
+	metrics.On("SetAllocated", mock.Anything).Maybe()
+	metrics.On("IncAllocationSuccess").Maybe()
+	metrics.On("IncAllocationError").Maybe()
 
-	ctrl := New(client, ipam, workers)
+	ctrl := New(client, ipam, metrics, workers)
 	ctrl.svcLister = corelisters.NewServiceLister(svcIdx)
 
-	return &fixture{ctrl: ctrl, client: client, ipam: ipam, svcIdx: svcIdx}
+	return &fixture{ctrl: ctrl, client: client, ipam: ipam, metrics: metrics, svcIdx: svcIdx}
 }

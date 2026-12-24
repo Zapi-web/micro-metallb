@@ -13,7 +13,6 @@ type ControlPlaneMetrics struct {
 	backendUp         *prometheus.GaugeVec
 	announcedVIPs     prometheus.Gauge
 	bgpSessionUp      *prometheus.GaugeVec
-	bgpSessionFlaps   *prometheus.CounterVec
 	reconcileTotal    *prometheus.CounterVec
 	reconcileDuration prometheus.Histogram
 	announceErrors    prometheus.Counter
@@ -39,10 +38,6 @@ func NewControlPlaneMetrics(reg prometheus.Registerer) *ControlPlaneMetrics {
 		bgpSessionUp: factory.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "microlb_bgp_session_up",
 			Help: "Whether the BGP session to the peer is established (1) or not (0).",
-		}, []string{"peer", "asn"}),
-		bgpSessionFlaps: factory.NewCounterVec(prometheus.CounterOpts{
-			Name: "microlb_bgp_session_flaps_total",
-			Help: "Number of BGP session flaps per peer.",
 		}, []string{"peer", "asn"}),
 		reconcileTotal: factory.NewCounterVec(prometheus.CounterOpts{
 			Name: "microlb_speaker_reconcile_total",
@@ -114,13 +109,7 @@ func (m *ControlPlaneMetrics) SetBGPSessionUp(peer string, asn uint32, up bool) 
 }
 
 func (m *ControlPlaneMetrics) DeleteBGPSession(peer string, asn uint32) {
-	asnLabel := strconv.FormatUint(uint64(asn), 10)
-	m.bgpSessionUp.DeleteLabelValues(peer, asnLabel)
-	m.bgpSessionFlaps.DeleteLabelValues(peer, asnLabel)
-}
-
-func (m *ControlPlaneMetrics) IncBGPSessionFlap(peer string, asn uint32) {
-	m.bgpSessionFlaps.WithLabelValues(peer, strconv.FormatUint(uint64(asn), 10)).Inc()
+	m.bgpSessionUp.DeleteLabelValues(peer, strconv.FormatUint(uint64(asn), 10))
 }
 
 func (m *ControlPlaneMetrics) ObserveReconcile(d time.Duration, err error) {

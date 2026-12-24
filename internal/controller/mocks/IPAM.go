@@ -41,6 +41,24 @@ func (_m *IPAM) Allocate(key string) (netip.Addr, error) {
 	return r0, r1
 }
 
+// Len provides a mock function with no fields
+func (_m *IPAM) Len() int {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for Len")
+	}
+
+	var r0 int
+	if rf, ok := ret.Get(0).(func() int); ok {
+		r0 = rf()
+	} else {
+		r0 = ret.Get(0).(int)
+	}
+
+	return r0
+}
+
 // Release provides a mock function with given fields: key
 func (_m *IPAM) Release(key string) {
 	_m.Called(key)

@@ -43,6 +43,12 @@ func TestReconcileService(t *testing.T) {
 				f.ipam.On("Allocate", testKey).Return(netip.MustParseAddr(testIP), nil).Once()
 			},
 			wantIngress: []corev1.LoadBalancerIngress{{IP: testIP}},
+			check: func(t *testing.T, f *fixture) {
+				t.Helper()
+				f.metrics.AssertCalled(t, "IncAllocationSuccess")
+				f.metrics.AssertNotCalled(t, "IncAllocationError")
+				f.metrics.AssertCalled(t, "SetAllocated", 0)
+			},
 		},
 		{
 			name: "releases IP when service is gone",

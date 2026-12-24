@@ -25,6 +25,7 @@ type fixture struct {
 	manager    *mocks.DataManager
 	announcer  *mocks.VIPAnnouncer
 	checker    *mocks.BackendChecker
+	metrics    *mocks.Metrics
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -35,6 +36,12 @@ func newFixture(t *testing.T) *fixture {
 	checker := mocks.NewBackendChecker(t)
 	checker.On("AddBackend", mock.Anything).Maybe()
 	checker.On("RemoveBackend", mock.Anything).Maybe()
+	metrics := mocks.NewMetrics(t)
+	metrics.On("ObserveReconcile", mock.Anything, mock.Anything).Maybe()
+	metrics.On("SetServiceBackends", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Maybe()
+	metrics.On("DeleteServiceBackends", mock.Anything, mock.Anything, mock.Anything).Maybe()
+	metrics.On("IncAnnounceError").Maybe()
+	metrics.On("IncWithdrawError").Maybe()
 	svcIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
 		cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
 	})
@@ -42,7 +49,7 @@ func newFixture(t *testing.T) *fixture {
 		cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
 	})
 
-	sp := New(nil, manager, announcer, checker, 1)
+	sp := New(nil, manager, announcer, checker, metrics, 1)
 	sp.svcLister = corelisters.NewServiceLister(svcIndexer)
 	sp.endpointLister = discoveryListers.NewEndpointSliceLister(epIndexer)
 
@@ -53,6 +60,7 @@ func newFixture(t *testing.T) *fixture {
 		manager:    manager,
 		announcer:  announcer,
 		checker:    checker,
+		metrics:    metrics,
 	}
 }
 

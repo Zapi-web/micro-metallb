@@ -19,6 +19,7 @@ import (
 
 	"github.com/zapi-web/micro-metallb/internal/domain"
 	"github.com/zapi-web/micro-metallb/internal/health"
+	healthmocks "github.com/zapi-web/micro-metallb/internal/health/mocks"
 	"github.com/zapi-web/micro-metallb/internal/speaker/mocks"
 )
 
@@ -45,8 +46,9 @@ func TestNew(t *testing.T) {
 			manager := mocks.NewDataManager(t)
 			announcer := mocks.NewVIPAnnouncer(t)
 			checker := mocks.NewBackendChecker(t)
+			metrics := mocks.NewMetrics(t)
 
-			sp := New(nil, manager, announcer, checker, tt.workers)
+			sp := New(nil, manager, announcer, checker, metrics, tt.workers)
 
 			require.Equal(t, tt.wantWorkers, sp.workersCount)
 			require.NotNil(t, sp.queue)
@@ -63,6 +65,7 @@ func TestStart(t *testing.T) {
 			mocks.NewDataManager(t),
 			mocks.NewVIPAnnouncer(t),
 			mocks.NewBackendChecker(t),
+			mocks.NewMetrics(t),
 			1,
 		)
 		ctx, cancel := context.WithCancel(t.Context())
@@ -76,7 +79,7 @@ func TestStart(t *testing.T) {
 }
 
 func TestStop(t *testing.T) {
-	sp := New(nil, mocks.NewDataManager(t), mocks.NewVIPAnnouncer(t), mocks.NewBackendChecker(t), 1)
+	sp := New(nil, mocks.NewDataManager(t), mocks.NewVIPAnnouncer(t), mocks.NewBackendChecker(t), mocks.NewMetrics(t), 1)
 
 	sp.Stop()
 
@@ -234,6 +237,8 @@ func TestReconcile(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Equal(t, []domain.Service{wantTCP, wantUDP}, f.sp.programmed[testKey])
+		f.metrics.AssertCalled(t, "SetServiceBackends", testKey, "tcp", uint16(80), 2, 2)
+		f.metrics.AssertCalled(t, "SetServiceBackends", testKey, "udp", uint16(53), 2, 2)
 	})
 
 	t.Run("deletes only ports with no ready backends", func(t *testing.T) {
@@ -442,6 +447,8 @@ func TestReconcile(t *testing.T) {
 		err := f.sp.reconcile(t.Context(), testKey)
 
 		require.ErrorContains(t, err, "announce failed")
+		f.metrics.AssertCalled(t, "IncAnnounceError")
+		f.metrics.AssertNotCalled(t, "IncWithdrawError")
 	})
 
 	t.Run("returns error when withdraw fails", func(t *testing.T) {
@@ -453,6 +460,8 @@ func TestReconcile(t *testing.T) {
 		err := f.sp.reconcile(t.Context(), testKey)
 
 		require.ErrorContains(t, err, "withdraw failed")
+		f.metrics.AssertCalled(t, "IncWithdrawError")
+		f.metrics.AssertNotCalled(t, "IncAnnounceError")
 	})
 }
 
@@ -641,7 +650,10 @@ func TestSpeaker_HealthCheckerIntegration(t *testing.T) {
 	}()
 
 	port := uint16(ln.Addr().(*net.TCPAddr).Port)
-	checker := health.New(1, time.Second)
+	healthMetrics := healthmocks.NewMetrics(t)
+	healthMetrics.On("SetBackendUp", mock.Anything, mock.Anything).Maybe()
+	healthMetrics.On("DeleteBackendUp", mock.Anything).Maybe()
+	checker := health.New(1, time.Second, healthMetrics)
 	t.Cleanup(checker.Stop)
 
 	f := newFixture(t)

@@ -23,15 +23,9 @@ import (
 
 const workers = 1
 
-//go:generate mockery --name IPAM
-type IPAM interface {
-	Allocate(key string) (netip.Addr, error)
-	Reserve(key, ipStr string) error
-	Release(key string)
-}
-
 type MicroLB struct {
 	clientSet    kubernetes.Interface
+	metrics      Metrics
 	ipam         IPAM
 	svcLister    corelisters.ServiceLister
 	queue        workqueue.TypedRateLimitingInterface[string]
@@ -39,13 +33,14 @@ type MicroLB struct {
 	workersCount int
 }
 
-func New(clientSet kubernetes.Interface, ipam IPAM, workersCount int) *MicroLB {
+func New(clientSet kubernetes.Interface, ipam IPAM, metrics Metrics, workersCount int) *MicroLB {
 	if workersCount <= 0 {
 		workersCount = workers
 	}
 
 	return &MicroLB{
 		clientSet: clientSet,
+		metrics:   metrics,
 		ipam:      ipam,
 		queue: workqueue.NewTypedRateLimitingQueue(
 			workqueue.NewTypedItemExponentialFailureRateLimiter[string](
@@ -83,6 +78,7 @@ func (m *MicroLB) Start(ctx context.Context) error {
 	if err := m.ipamWarmUp(); err != nil {
 		return err
 	}
+	m.metrics.SetAllocated(m.ipam.Len())
 
 	for range m.workersCount {
 		m.wg.Go(func() {
@@ -127,8 +123,12 @@ func (m *MicroLB) ipamWarmUp() error {
 }
 
 func (m *MicroLB) runWorker(ctx context.Context) {
-	recServ := func(item string) error {
-		defer m.queue.Done(item)
+	recServ := func(item string) (err error) {
+		start := time.Now()
+		defer func() {
+			m.queue.Done(item)
+			m.metrics.ObserveReconcile(time.Since(start), err)
+		}()
 		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		return m.reconcileService(reqCtx, item)
@@ -153,6 +153,8 @@ func (m *MicroLB) runWorker(ctx context.Context) {
 }
 
 func (m *MicroLB) reconcileService(ctx context.Context, item string) error {
+	defer func() { m.metrics.SetAllocated(m.ipam.Len()) }()
+
 	ns, name, err := cache.SplitMetaNamespaceKey(item)
 	if err != nil {
 		return nil //nolint:nilerr // malformed queue key: drop it instead of retrying forever
@@ -184,7 +186,15 @@ func (m *MicroLB) reconcileService(ctx context.Context, item string) error {
 	return nil
 }
 
-func (m *MicroLB) allocateVIP(ctx context.Context, svc *corev1.Service, item string) (netip.Addr, error) {
+func (m *MicroLB) allocateVIP(ctx context.Context, svc *corev1.Service, item string) (_ netip.Addr, returnErr error) {
+	defer func() {
+		if returnErr != nil {
+			m.metrics.IncAllocationError()
+		} else {
+			m.metrics.IncAllocationSuccess()
+		}
+	}()
+
 	receivedIP, err := m.ipam.Allocate(item)
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("failed to allocate IP to LoadBalancer %s: %w", item, err)

@@ -23,30 +23,12 @@ import (
 
 const workers = 1
 
-//go:generate mockery --name DataManager
-type DataManager interface {
-	UpsertService(s domain.Service) error
-	DeleteService(s domain.Service) error
-}
-
-//go:generate mockery --name VIPAnnouncer
-type VIPAnnouncer interface {
-	Announce(vip netip.Addr) error
-	Withdraw(vip netip.Addr) error
-}
-
-//go:generate mockery --name BackendChecker
-type BackendChecker interface {
-	AddBackend(domain.Backend)
-	RemoveBackend(domain.Backend)
-	GetStatus(domain.Backend) (bool, error)
-}
-
 type Speaker struct {
 	clientSet      kubernetes.Interface
 	announcer      VIPAnnouncer
 	manager        DataManager
 	checker        BackendChecker
+	metrics        Metrics
 	svcLister      corelisters.ServiceLister
 	endpointLister discoveryListers.EndpointSliceLister
 	queue          workqueue.TypedRateLimitingInterface[string]
@@ -62,6 +44,7 @@ func New(
 	dataManager DataManager,
 	announcer VIPAnnouncer,
 	checker BackendChecker,
+	metrics Metrics,
 	workersCount int,
 ) *Speaker {
 	if workersCount <= 0 {
@@ -72,6 +55,7 @@ func New(
 		clientSet: clientSet,
 		manager:   dataManager,
 		announcer: announcer,
+		metrics:   metrics,
 		checker:   checker,
 		queue: workqueue.NewTypedRateLimitingQueue(
 			workqueue.NewTypedItemExponentialFailureRateLimiter[string](
@@ -207,6 +191,8 @@ func (s *Speaker) reconcile(ctx context.Context, item string) error {
 			return fmt.Errorf("failed to check backend health: %w", err)
 		}
 
+		s.metrics.SetServiceBackends(item, protocolLabel(proto), uint16(port.Port), len(backends[i]), len(backs))
+
 		if len(backs) == 0 {
 			if err := s.manager.DeleteService(domain.Service{
 				VIP:      vip,
@@ -269,10 +255,12 @@ func (s *Speaker) reconcile(ctx context.Context, item string) error {
 	}
 	if len(services) > 0 {
 		if err := s.announcer.Announce(vip); err != nil {
+			s.metrics.IncAnnounceError()
 			return err
 		}
 	} else {
 		if err := s.announcer.Withdraw(vip); err != nil {
+			s.metrics.IncWithdrawError()
 			return err
 		}
 	}
@@ -352,8 +340,13 @@ func (s *Speaker) healthyBackends(backends []domain.Backend) ([]domain.Backend, 
 }
 
 func (s *Speaker) runWorker(ctx context.Context) {
-	reconcile := func(item string) error {
-		defer s.queue.Done(item)
+	reconcile := func(item string) (err error) {
+		start := time.Now()
+		defer func() {
+			s.queue.Done(item)
+			s.metrics.ObserveReconcile(time.Since(start), err)
+		}()
+
 		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		return s.reconcile(reqCtx, item)
@@ -415,7 +408,9 @@ func (s *Speaker) cleanup(ctx context.Context, item string) error {
 			continue
 		}
 		seen[e.VIP] = struct{}{}
+		s.metrics.DeleteServiceBackends(item, protocolLabel(uint8(e.Port)), e.Port)
 		if err := s.announcer.Withdraw(e.VIP); err != nil {
+			s.metrics.IncWithdrawError()
 			errs = append(errs, err)
 		}
 	}
@@ -425,4 +420,15 @@ func (s *Speaker) cleanup(ctx context.Context, item string) error {
 	}
 
 	return nil
+}
+
+func protocolLabel(port uint8) string {
+	switch port {
+	case domain.ProtoTCP:
+		return "tcp"
+	case domain.ProtoUDP:
+		return "udp"
+	default:
+		return "another"
+	}
 }
