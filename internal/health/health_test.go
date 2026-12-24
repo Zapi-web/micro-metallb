@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zapi-web/micro-metallb/internal/domain"
+	"github.com/zapi-web/micro-metallb/internal/health/mocks"
 )
 
 func newTestBackend() domain.Backend {
@@ -29,7 +31,11 @@ func newTestChecker(
 		probe = func(context.Context, domain.Backend) bool { return true }
 	}
 
-	c := New(workers, interval)
+	metrics := mocks.NewMetrics(t)
+	metrics.On("SetBackendUp", mock.Anything, mock.Anything).Maybe()
+	metrics.On("DeleteBackendUp", mock.Anything).Maybe()
+
+	c := New(workers, interval, metrics)
 	c.checkInterval = interval
 	c.probe = probe
 	t.Cleanup(c.Stop)
@@ -117,7 +123,7 @@ func TestNew(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := New(tt.workers, tt.interval)
+			c := New(tt.workers, tt.interval, mocks.NewMetrics(t))
 			t.Cleanup(c.Stop)
 
 			require.Equal(t, tt.wantWorkers, c.workerCount)

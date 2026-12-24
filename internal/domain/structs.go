@@ -20,3 +20,15 @@ type Service struct {
 	Port     uint16
 	Backends []Backend
 }
+
+type DataPlaneStats struct {
+	Rx        uint64
+	CtHit     uint64
+	NewFlow   uint64
+	Tx        uint64
+	NoSvc     uint64
+	SnatFail  uint64
+	Frag      uint64
+	FibFail   uint64
+	LocalPass uint64
+}

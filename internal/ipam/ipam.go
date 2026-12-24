@@ -110,6 +110,13 @@ func (a *Allocator) Reserve(key, ipStr string) error {
 	return nil
 }
 
+func (a *Allocator) Len() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	return len(a.keyToIP)
+}
+
 func (a *Allocator) offsetToAddr(off uint64) netip.Addr {
 	b := a.base.As16()
 	low := binary.BigEndian.Uint64(b[8:])

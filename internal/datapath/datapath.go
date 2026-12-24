@@ -30,18 +30,6 @@ type Manager struct {
 	resolver  Resolver
 }
 
-type Stats struct {
-	Rx        uint64
-	CtHit     uint64
-	NewFlow   uint64
-	Tx        uint64
-	NoSvc     uint64
-	SnatFail  uint64
-	Frag      uint64
-	FibFail   uint64
-	LocalPass uint64
-}
-
 type Resolver interface {
 	Run(ctx context.Context)
 	UpsertService(domain.Service)
@@ -160,13 +148,13 @@ func (m *Manager) SetConfig(snatIP netip.Addr, portMin, portMax uint16) error {
 	return m.objs.LbCfg.Put(uint32(0), &cfg)
 }
 
-func (m *Manager) Stats() (Stats, error) {
+func (m *Manager) Stats() (domain.DataPlaneStats, error) {
 	var perCPU []xdpLbLbStats
 	if err := m.objs.LbStats.Lookup(uint32(0), &perCPU); err != nil {
-		return Stats{}, fmt.Errorf("failed to read stats: %w", err)
+		return domain.DataPlaneStats{}, fmt.Errorf("failed to read stats: %w", err)
 	}
 
-	var s Stats
+	var s domain.DataPlaneStats
 	for _, v := range perCPU {
 		s.Rx += v.Rx
 		s.CtHit += v.CtHit

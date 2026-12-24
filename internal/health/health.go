@@ -22,6 +22,12 @@ const (
 	unhealthyThreshold   = 3
 )
 
+//go:generate mockery --name Metrics
+type Metrics interface {
+	SetBackendUp(backend string, up bool)
+	DeleteBackendUp(backend string)
+}
+
 type status struct {
 	alive bool
 	fails int
@@ -32,6 +38,7 @@ type Checker struct {
 	backends       map[domain.Backend]int
 	backendsStatus map[domain.Backend]status
 	onChange       func(domain.Backend)
+	metrics        Metrics
 	workerCount    int
 	checkInterval  time.Duration
 	mu             sync.RWMutex
@@ -41,7 +48,7 @@ type Checker struct {
 	probe          func(context.Context, domain.Backend) bool
 }
 
-func New(workerCount int, checkInterval time.Duration) *Checker {
+func New(workerCount int, checkInterval time.Duration, metrics Metrics) *Checker {
 	if workerCount <= 0 {
 		slog.Warn(
 			"worker count must be positive, falling back to default",
@@ -67,6 +74,7 @@ func New(workerCount int, checkInterval time.Duration) *Checker {
 		backends:       make(map[domain.Backend]int),
 		backendsStatus: make(map[domain.Backend]status),
 		workerCount:    workerCount,
+		metrics:        metrics,
 		checkInterval:  checkInterval,
 		queue: workqueue.NewTypedRateLimitingQueue(
 			workqueue.DefaultTypedControllerRateLimiter[domain.Backend](),
@@ -107,6 +115,7 @@ func (c *Checker) AddBackend(key domain.Backend) {
 	c.mu.Unlock()
 
 	if first {
+		c.metrics.SetBackendUp(ipLabel(key), false)
 		c.queue.AddAfter(key, 0)
 	}
 }
@@ -124,6 +133,7 @@ func (c *Checker) RemoveBackend(key domain.Backend) {
 	if val == 0 {
 		delete(c.backends, key)
 		delete(c.backendsStatus, key)
+		c.metrics.DeleteBackendUp(ipLabel(key))
 		return
 	}
 	c.backends[key] = val
@@ -230,6 +240,9 @@ func (c *Checker) setStatus(key domain.Backend, alive bool) {
 	changed := oldAlive != backStatus.alive
 	onChange := c.onChange
 	c.mu.Unlock()
+	if changed {
+		c.metrics.SetBackendUp(ipLabel(key), backStatus.alive)
+	}
 
 	if changed && onChange != nil {
 		onChange(key)
@@ -250,4 +263,8 @@ func jitteredInterval(base time.Duration) time.Duration {
 	}
 
 	return base + time.Duration(n.Int64())
+}
+
+func ipLabel(b domain.Backend) string {
+	return netip.AddrPortFrom(b.IP, b.Port).String()
 }
