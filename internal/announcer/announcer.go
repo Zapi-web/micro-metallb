@@ -22,6 +22,7 @@ type Announcer struct {
 	cfg             Config
 	nextHop         netip.Addr
 	speaker         speaker
+	metrics         Metrics
 	shutdownTimeout time.Duration
 	startMu         sync.Mutex // serializes Run/Stop transitions
 	opMu            sync.Mutex // guards held and serializes check→gobgp→mutate
@@ -41,7 +42,12 @@ type Config struct {
 	Peers      []Peer
 }
 
-func New(cfg Config, nextHop netip.Addr, shutdownTimeout time.Duration) (*Announcer, error) {
+func New(
+	cfg Config,
+	nextHop netip.Addr,
+	shutdownTimeout time.Duration,
+	metrics Metrics,
+) (*Announcer, error) {
 	if !nextHop.Is4() {
 		return nil, fmt.Errorf("next-hop must be IPv4, got %s", nextHop.String())
 	}
@@ -54,6 +60,7 @@ func New(cfg Config, nextHop netip.Addr, shutdownTimeout time.Duration) (*Announ
 		nextHop:         nextHop,
 		shutdownTimeout: shutdownTimeout,
 		speaker:         newGobgpSpeaker(),
+		metrics:         metrics,
 		held:            make(map[netip.Addr]struct{}),
 	}, nil
 }
@@ -70,7 +77,7 @@ func (a *Announcer) Run(ctx context.Context) error {
 		return fmt.Errorf("failed to start bgp: %w", err)
 	}
 
-	if err := a.speaker.watchPeerState(ctx, a.onSessionUp); err != nil {
+	if err := a.speaker.watchPeerState(ctx, a.onPeerState); err != nil {
 		_ = a.speaker.stop(context.Background())
 		return fmt.Errorf("failed to watch peer state: %w", err)
 	}
@@ -80,6 +87,7 @@ func (a *Announcer) Run(ctx context.Context) error {
 			_ = a.speaker.stop(context.Background())
 			return fmt.Errorf("failed to add pear %s: %w", p.Address, err)
 		}
+		a.metrics.SetBGPSessionUp(p.Address.String(), p.ASN, false)
 	}
 
 	a.started.Store(true)
@@ -100,6 +108,10 @@ func (a *Announcer) Stop() error {
 
 	errWithdraw := a.withdrawAll()
 	errStop := a.speaker.stop(ctx)
+
+	for _, p := range a.cfg.Peers {
+		a.metrics.SetBGPSessionUp(p.Address.String(), p.ASN, false)
+	}
 
 	var errs []error
 	if errWithdraw != nil {
@@ -136,6 +148,7 @@ func (a *Announcer) Announce(vip netip.Addr) error {
 
 	slog.Debug("announced vip", "vip", vip.String(), "next_hop", a.nextHop.String())
 	a.held[vip] = struct{}{}
+	a.metrics.SetAnnouncedVIPs(len(a.held))
 
 	return nil
 }
@@ -161,6 +174,7 @@ func (a *Announcer) Withdraw(vip netip.Addr) error {
 
 	slog.Debug("withdrew vip", "vip", vip.String(), "next_hop", a.nextHop.String())
 	delete(a.held, vip)
+	a.metrics.SetAnnouncedVIPs(len(a.held))
 
 	return nil
 }
@@ -174,6 +188,7 @@ func (a *Announcer) withdrawAll() error {
 		vips = append(vips, vip)
 	}
 	a.held = make(map[netip.Addr]struct{})
+	a.metrics.SetAnnouncedVIPs(0)
 
 	errs := make([]error, 0)
 	for _, vip := range vips {
@@ -187,6 +202,13 @@ func (a *Announcer) withdrawAll() error {
 	}
 
 	return nil
+}
+
+func (a *Announcer) onPeerState(peer Peer, up bool) {
+	a.metrics.SetBGPSessionUp(peer.Address.String(), peer.ASN, up)
+	if up {
+		a.onSessionUp()
+	}
 }
 
 func (a *Announcer) onSessionUp() {

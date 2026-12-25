@@ -104,17 +104,17 @@ func (_m *mockSpeaker) stop(ctx context.Context) error {
 	return r0
 }
 
-// watchPeerState provides a mock function with given fields: ctx, onUp
-func (_m *mockSpeaker) watchPeerState(ctx context.Context, onUp func()) error {
-	ret := _m.Called(ctx, onUp)
+// watchPeerState provides a mock function with given fields: ctx, onState
+func (_m *mockSpeaker) watchPeerState(ctx context.Context, onState func(Peer, bool)) error {
+	ret := _m.Called(ctx, onState)
 
 	if len(ret) == 0 {
 		panic("no return value specified for watchPeerState")
 	}
 
 	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, func()) error); ok {
-		r0 = rf(ctx, onUp)
+	if rf, ok := ret.Get(0).(func(context.Context, func(Peer, bool)) error); ok {
+		r0 = rf(ctx, onState)
 	} else {
 		r0 = ret.Error(0)
 	}

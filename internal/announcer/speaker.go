@@ -24,7 +24,7 @@ type speaker interface {
 	addPeer(ctx context.Context, peer Peer) error
 	addPath(vip netip.Prefix, nextHop netip.Addr) error
 	deletePath(vip netip.Prefix, nextHop netip.Addr) error
-	watchPeerState(ctx context.Context, onUp func()) error
+	watchPeerState(ctx context.Context, onState func(Peer, bool)) error
 	stop(ctx context.Context) error
 }
 
@@ -126,7 +126,7 @@ func (s *gobgpSpeaker) deletePath(vip netip.Prefix, nextHop netip.Addr) error {
 	return nil
 }
 
-func (s *gobgpSpeaker) watchPeerState(ctx context.Context, onUp func()) error {
+func (s *gobgpSpeaker) watchPeerState(ctx context.Context, onState func(Peer, bool)) error {
 	if s.server == nil {
 		return errServerIsNotStarted
 	}
@@ -136,13 +136,18 @@ func (s *gobgpSpeaker) watchPeerState(ctx context.Context, onUp func()) error {
 			if ev.Type != apiutil.PEER_EVENT_STATE {
 				return
 			}
-			peer := ev.Peer.Conf.NeighborAddress.String()
-			state := ev.Peer.State.SessionState.String()
-			slog.DebugContext(ctx, "peer state changed", "peer", peer, "state", state)
-			if ev.Peer.State.SessionState == bgp.BGP_FSM_ESTABLISHED {
-				slog.InfoContext(ctx, "peer session established", "peer", peer)
-				onUp()
+			peerAddr, err := netip.ParseAddr(ev.Peer.Conf.NeighborAddress.String())
+			if err != nil {
+				slog.WarnContext(ctx, "invalid peer address in event", "err", err)
+				return
 			}
+			peer := Peer{Address: peerAddr, ASN: ev.Peer.Conf.PeerASN}
+			up := ev.Peer.State.SessionState == bgp.BGP_FSM_ESTABLISHED
+			slog.DebugContext(ctx, "peer state changed", "peer", peerAddr, "state", ev.Peer.State.SessionState.String())
+			if up {
+				slog.InfoContext(ctx, "peer session established", "peer", peerAddr)
+			}
+			onState(peer, up)
 		},
 	}, server.WatchPeer())
 	if err != nil {

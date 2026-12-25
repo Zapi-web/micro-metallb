@@ -9,16 +9,22 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zapi-web/micro-metallb/internal/announcer/mocks"
 )
 
 func newTestAnnouncer(t *testing.T) (*Announcer, *mockSpeaker) {
 	t.Helper()
 
 	sp := newMockSpeaker(t)
+	metrics := mocks.NewMetrics(t)
+	metrics.On("SetAnnouncedVIPs", mock.Anything).Maybe()
+	metrics.On("SetBGPSessionUp", mock.Anything, mock.Anything, mock.Anything).Maybe()
 	a := &Announcer{
 		cfg:             Config{LocalASN: 64512, RouterID: netip.MustParseAddr("10.0.0.1")},
 		nextHop:         netip.MustParseAddr("10.0.0.1"),
 		speaker:         sp,
+		metrics:         metrics,
 		shutdownTimeout: time.Second,
 		held:            make(map[netip.Addr]struct{}),
 	}
@@ -45,7 +51,7 @@ func TestNew(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			a, err := New(Config{}, netip.MustParseAddr(tt.nextHop), 3*time.Second)
+			a, err := New(Config{}, netip.MustParseAddr(tt.nextHop), 3*time.Second, mocks.NewMetrics(t))
 
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
@@ -63,7 +69,7 @@ func TestNew(t *testing.T) {
 	}
 
 	t.Run("defaults non-positive shutdown timeout", func(t *testing.T) {
-		a, err := New(Config{}, netip.MustParseAddr("10.0.0.1"), 0)
+		a, err := New(Config{}, netip.MustParseAddr("10.0.0.1"), 0, mocks.NewMetrics(t))
 		require.NoError(t, err)
 		require.Equal(t, defaultShutdownTimeout, a.shutdownTimeout)
 	})
