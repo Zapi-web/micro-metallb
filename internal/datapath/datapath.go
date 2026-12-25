@@ -186,6 +186,19 @@ func (m *Manager) Close() error {
 	return err
 }
 
+func (m *Manager) Health(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := m.link.Info(); err != nil {
+		return fmt.Errorf("failed to check xdp link: %w", err)
+	}
+	if _, err := m.Stats(); err != nil {
+		return fmt.Errorf("failed to check bpf maps: %w", err)
+	}
+	return nil
+}
+
 func attachXDP(iface string, opts link.XDPOptions) (link.Link, error) {
 	tp, err := link.AttachXDP(opts)
 	if err == nil {

@@ -211,6 +211,13 @@ func (a *Announcer) onPeerState(peer Peer, up bool) {
 	}
 }
 
+func (a *Announcer) Ready() error {
+	if !a.started.Load() {
+		return errors.New("announcer is not started")
+	}
+	return nil
+}
+
 func (a *Announcer) onSessionUp() {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()

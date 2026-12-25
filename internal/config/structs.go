@@ -13,6 +13,7 @@ type AppConfig struct {
 }
 
 type SpeakerConfig struct {
+	ServerConfig
 	LogLevel                 string        `env:"LOG_LEVEL"                  env-default:"info"`
 	LbIface                  string        `env:"LB_IFACE"                                        env-required:"true"`
 	SnatIP                   string        `env:"SNAT_IP"                                         env-required:"true"`
@@ -20,6 +21,7 @@ type SpeakerConfig struct {
 	PortMax                  uint16        `env:"PORT_MAX"                   env-default:"65535"`
 	WorkerCount              int           `env:"SPEAKER_WORKER_COUNT"       env-default:"1"`
 	PingInterval             time.Duration `env:"PING_INTERVAL"              env-default:"15s"`
+	ReadinessCheckInterval   time.Duration `env:"READINESS_CHECK_INTERVAL"   env-default:"1s"`
 	AnnouncerMode            string        `env:"ANNOUNCER_MODE"             env-default:"bgp"`
 	BGPLocalASN              uint32        `env:"BGP_LOCAL_ASN"`
 	BGPRouterID              string        `env:"BGP_ROUTER_ID"`

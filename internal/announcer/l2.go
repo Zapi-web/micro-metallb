@@ -58,6 +58,10 @@ func (a *L2Announcer) Stop() error {
 	return nil
 }
 
+func (a *L2Announcer) Ready() error {
+	return nil
+}
+
 func (a *L2Announcer) Announce(vip netip.Addr) error {
 	if !vip.Is4() {
 		return fmt.Errorf("vip %s must be IPv4", vip)
